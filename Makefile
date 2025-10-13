@@ -1,7 +1,7 @@
-.PHONY := install run lint update-service
+.PHONY := install run lint update
 
 install:
-	python3.11 -m venv .venv
+	python3 -m venv .venv
 	.venv/bin/pip install -e .
 
 run:
@@ -10,7 +10,7 @@ run:
 lint:
 	ruff check .
 
-update-service:
+update:
 	systemctl stop girls-discord-bot
 	cd /root/girls-discord-bot && git pull
 	/root/girls-discord-bot/.venv/bin/pip install -e /root/girls-discord-bot

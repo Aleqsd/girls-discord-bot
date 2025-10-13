@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
@@ -13,6 +14,10 @@ from girls_discord_bot.services.transcription import (
     TranscriptionError,
 )
 from girls_discord_bot.services.health import HealthServer
+from girls_discord_bot.services.summary import OpenAISummarizer, SummaryError
+
+if TYPE_CHECKING:
+    from girls_discord_bot.services.summary import Summary
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +39,7 @@ class VoiceTranscriptBot(discord.Client):
 
         super().__init__(intents=intents)
         self.transcriber = OpenAITranscriber()
+        self.summarizer = OpenAISummarizer()
         self.tree = app_commands.CommandTree(self)
         self.health_server = HealthServer(
             host=settings.health_host,
@@ -139,8 +145,21 @@ class VoiceTranscriptBot(discord.Client):
                 )
                 return
 
+        summary_requested = False
+        summary: Summary | None = None
+        if len(transcript.text) > 400:
+            summary_requested = True
+            try:
+                summary = await self.summarizer.summarize(transcript.text)
+            except SummaryError as exc:
+                log.warning("Summary error for message %s: %s", message.id, exc)
+            except Exception:  # pragma: no cover - safety net for unexpected errors
+                log.exception("Unexpected error while generating summary for message %s", message.id)
+
         formatted_message = self._build_transcript_message(
             transcript=transcript,
+            summary=summary,
+            summary_requested=summary_requested,
         )
         log.info(
             "Posting transcript for message %s attachment %s",
@@ -158,9 +177,18 @@ class VoiceTranscriptBot(discord.Client):
         self,
         *,
         transcript: Transcript,
+        summary: Summary | None,
+        summary_requested: bool,
     ) -> str:
         quote = _format_block_quote(transcript.text)
-        return quote
+        parts = [quote]
+
+        if summary:
+            parts.append(f"Résumé : {summary.text}")
+        elif summary_requested:
+            parts.append("Résumé indisponible pour le moment.")
+
+        return "\n\n".join(parts)
 
     async def close(self) -> None:
         await self.health_server.stop()

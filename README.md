@@ -7,6 +7,7 @@ A minimalist Discord bot that listens for voice messages, transcribes them with 
 - Detects Discord voice messages and other audio attachments automatically.
 - Streams audio to OpenAI's Whisper API for fast, accurate transcription.
 - Replies with the full transcript as a block quote for easy copy/paste.
+- Adds a concise summary when the transcript exceeds 400 characters.
 - Provides health checks via Discord (`!health`, `/healthcheck`) and an HTTP endpoint.
 - Configurable language hint, model, and file size guardrails via environment variables.
 
@@ -51,6 +52,7 @@ Environment variables drive all secrets and optional tuning:
 | `DISCORD_BOT_TOKEN`    | ✅       | –                        | Token from the Discord Developer Portal.       |
 | `OPENAI_API_KEY`       | ✅       | –                        | OpenAI key with Whisper access.                |
 | `TRANSCRIPTION_MODEL`  | ❌       | `gpt-4o-mini-transcribe` | Any compatible OpenAI transcription model.     |
+| `SUMMARY_MODEL`        | ❌       | `gpt-4o-mini`            | Model used for summaries when transcripts exceed 400 chars. |
 | `DEFAULT_VOICE_LOCALE` | ❌       | –                        | Language hint such as `en` or `fr`.            |
 | `MAX_AUDIO_BYTES`      | ❌       | `26214400`               | Reject files larger than this many bytes.      |
 | `LOG_LEVEL`            | ❌       | `INFO`                   | Logging verbosity (`DEBUG`, `INFO`, etc.).     |

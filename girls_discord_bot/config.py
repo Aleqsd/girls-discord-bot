@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 
 
 DEFAULT_TRANSCRIPTION_MODEL = "gpt-4o-mini-transcribe"
+DEFAULT_SUMMARY_MODEL = "gpt-4o-mini"
 DEFAULT_MAX_AUDIO_BYTES = 25 * 1024 * 1024  # OpenAI Whisper API limit (25 MB)
 DEFAULT_LOG_LEVEL = "INFO"
 DEFAULT_LOG_FILE = "logs/bot.log"
@@ -28,6 +29,7 @@ class Settings:
     discord_bot_token: str
     openai_api_key: str
     transcription_model: str = field(default=DEFAULT_TRANSCRIPTION_MODEL)
+    summary_model: str = field(default=DEFAULT_SUMMARY_MODEL)
     default_voice_locale: str | None = field(default=None)
     max_audio_bytes: int = field(default=DEFAULT_MAX_AUDIO_BYTES)
     log_level: str = field(default=DEFAULT_LOG_LEVEL)
@@ -48,6 +50,7 @@ class Settings:
             raise ConfigurationError("Missing OPENAI_API_KEY environment variable.")
 
         transcription_model = os.getenv("TRANSCRIPTION_MODEL") or DEFAULT_TRANSCRIPTION_MODEL
+        summary_model = os.getenv("SUMMARY_MODEL") or DEFAULT_SUMMARY_MODEL
         default_voice_locale = os.getenv("DEFAULT_VOICE_LOCALE")
 
         try:
@@ -68,6 +71,7 @@ class Settings:
             discord_bot_token=discord_bot_token,
             openai_api_key=openai_api_key,
             transcription_model=transcription_model,
+            summary_model=summary_model,
             default_voice_locale=default_voice_locale,
             max_audio_bytes=max_audio_bytes,
             log_level=log_level,
