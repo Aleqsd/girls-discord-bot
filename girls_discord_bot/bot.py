@@ -188,7 +188,7 @@ class VoiceTranscriptBot(discord.Client):
         elif summary_requested:
             parts.append("Résumé indisponible pour le moment.")
 
-        return "\n\n".join(parts)
+        return "\n".join(parts)
 
     async def close(self) -> None:
         await self.health_server.stop()
