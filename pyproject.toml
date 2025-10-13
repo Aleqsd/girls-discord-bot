@@ -22,5 +22,8 @@ dev = [
     "ruff>=0.3.0",
 ]
 
+[tool.setuptools]
+packages = ["girls_discord_bot"]
+
 [tool.ruff]
 line-length = 100
