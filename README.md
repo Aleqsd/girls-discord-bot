@@ -6,7 +6,7 @@ A minimalist Discord bot that listens for voice messages, transcribes them with 
 
 - Detects Discord voice messages and other audio attachments automatically.
 - Streams audio to OpenAI's Whisper API for fast, accurate transcription.
-- Replies with the full transcript as a block quote and a sarcastic emoji-laced one-line summary (in French).
+- Replies with the full transcript as a block quote for easy copy/paste.
 - Provides health checks via Discord (`!health`, `/healthcheck`) and an HTTP endpoint.
 - Configurable language hint, model, and file size guardrails via environment variables.
 
@@ -46,18 +46,17 @@ The bot will log to stdout and `logs/bot.log` (by default). Join a channel, send
 
 Environment variables drive all secrets and optional tuning:
 
-| Variable               | Required | Default                  | Description                                |
-| ---------------------- | -------- | ------------------------ | ------------------------------------------ |
-| `DISCORD_BOT_TOKEN`    | ✅       | –                        | Token from the Discord Developer Portal.   |
-| `OPENAI_API_KEY`       | ✅       | –                        | OpenAI key with Whisper access.            |
-| `TRANSCRIPTION_MODEL`  | ❌       | `gpt-4o-mini-transcribe` | Any compatible OpenAI transcription model. |
-| `SUMMARY_MODEL`        | ❌       | `gpt-4o-mini`            | Model used for the sarcastic summary line. |
-| `DEFAULT_VOICE_LOCALE` | ❌       | –                        | Language hint such as `en` or `fr`.        |
-| `MAX_AUDIO_BYTES`      | ❌       | `26214400`               | Reject files larger than this many bytes.  |
-| `LOG_LEVEL`            | ❌       | `INFO`                   | Logging verbosity (`DEBUG`, `INFO`, etc.). |
+| Variable               | Required | Default                  | Description                                    |
+| ---------------------- | -------- | ------------------------ | ---------------------------------------------- |
+| `DISCORD_BOT_TOKEN`    | ✅       | –                        | Token from the Discord Developer Portal.       |
+| `OPENAI_API_KEY`       | ✅       | –                        | OpenAI key with Whisper access.                |
+| `TRANSCRIPTION_MODEL`  | ❌       | `gpt-4o-mini-transcribe` | Any compatible OpenAI transcription model.     |
+| `DEFAULT_VOICE_LOCALE` | ❌       | –                        | Language hint such as `en` or `fr`.            |
+| `MAX_AUDIO_BYTES`      | ❌       | `26214400`               | Reject files larger than this many bytes.      |
+| `LOG_LEVEL`            | ❌       | `INFO`                   | Logging verbosity (`DEBUG`, `INFO`, etc.).     |
 | `LOG_FILE`             | ❌       | `logs/bot.log`           | File path for persisted logs (empty disables). |
-| `HEALTH_HOST`          | ❌       | `127.0.0.1`              | Interface for the HTTP health probe.        |
-| `HEALTH_PORT`          | ❌       | `8767`                   | Port for the HTTP health probe.             |
+| `HEALTH_HOST`          | ❌       | `127.0.0.1`              | Interface for the HTTP health probe.           |
+| `HEALTH_PORT`          | ❌       | `8767`                   | Port for the HTTP health probe.                |
 
 ### Secrets management
 
@@ -73,16 +72,31 @@ Environment variables drive all secrets and optional tuning:
 
 ## Ubuntu Service Setup
 
-1. Copy the repository to your VPS (e.g. `/opt/girls-discord-bot`) and ensure the directory is owned by the service user.
-2. Create a virtual environment and install the package:
+1. Clone the repository to `/root/girls-discord-bot`:
    ```bash
-   python3.11 -m venv /opt/girls-discord-bot/.venv
-   /opt/girls-discord-bot/.venv/bin/pip install -e /opt/girls-discord-bot
+   sudo git clone https://github.com/<your-username>/girls-discord-bot.git /root/girls-discord-bot
+   sudo chown -R root:root /root/girls-discord-bot
    ```
-3. Duplicate `.env.example` to `/opt/girls-discord-bot/.env`, fill in `DISCORD_BOT_TOKEN`, `OPENAI_API_KEY`, and any overrides. Restrict file permissions (`chmod 600`).
-4. Create the log directory (`mkdir -p /opt/girls-discord-bot/logs`) and make sure the service user can write to it.
-5. Add `/etc/systemd/system/girls-discord-bot.service`:
-   ```ini
+2. Create the virtual environment and install the package:
+   ```bash
+   python3.11 -m venv /root/girls-discord-bot/.venv
+   /root/girls-discord-bot/.venv/bin/pip install -e /root/girls-discord-bot
+   ```
+3. Copy and edit environment variables, then lock down the file:
+   ```bash
+   cp /root/girls-discord-bot/.env.example /root/girls-discord-bot/.env
+   nano /root/girls-discord-bot/.env   # fill in DISCORD_BOT_TOKEN, OPENAI_API_KEY, etc.
+   chmod 600 /root/girls-discord-bot/.env
+   ```
+4. Prepare the log directory:
+   ```bash
+   mkdir -p /root/girls-discord-bot/logs
+   chmod 755 /root/girls-discord-bot/logs
+   ```
+5. Write the `systemd` unit:
+
+   ```bash
+   sudo tee /etc/systemd/system/girls-discord-bot.service >/dev/null <<'EOF'
    [Unit]
    Description=Girls Discord transcription bot
    After=network-online.target
@@ -90,42 +104,71 @@ Environment variables drive all secrets and optional tuning:
 
    [Service]
    Type=simple
-   WorkingDirectory=/opt/girls-discord-bot
-   EnvironmentFile=/opt/girls-discord-bot/.env
-   ExecStart=/opt/girls-discord-bot/.venv/bin/python -m girls_discord_bot
+   WorkingDirectory=/root/girls-discord-bot
+   EnvironmentFile=/root/girls-discord-bot/.env
+   ExecStart=/root/girls-discord-bot/.venv/bin/python -m girls_discord_bot
    Restart=on-failure
    RestartSec=5
-   User=your-linux-user
-   Group=your-linux-user
-   StandardOutput=append:/opt/girls-discord-bot/logs/service.log
+   User=root
+   Group=root
+   StandardOutput=append:/root/girls-discord-bot/logs/service.log
    StandardError=inherit
 
    [Install]
    WantedBy=multi-user.target
+   EOF
    ```
-6. Reload and enable the service:
+
+6. Reload `systemd`, enable, and start the bot:
    ```bash
    sudo systemctl daemon-reload
    sudo systemctl enable girls-discord-bot
    sudo systemctl start girls-discord-bot
    ```
-7. Monitor with `sudo systemctl status girls-discord-bot` or `journalctl -u girls-discord-bot -f`.
+7. Monitor the service:
+   ```bash
+   sudo systemctl status girls-discord-bot
+   journalctl -u girls-discord-bot -f
+   ```
 
+## Ubuntu Service Update
+
+1. Open a root shell on the server:
+   ```bash
+   sudo -i
+   ```
+2. Stop the running bot before pulling new code:
+   ```bash
+   systemctl stop girls-discord-bot
+   ```
+3. Fetch the latest commit and reinstall in the virtual environment:
+   ```bash
+   cd /root/girls-discord-bot
+   git pull
+   /root/girls-discord-bot/.venv/bin/pip install -e /root/girls-discord-bot
+   ```
+4. Start the service again and confirm it is healthy:
+   ```bash
+   systemctl start girls-discord-bot
+   systemctl status girls-discord-bot --no-pager
+   journalctl -u girls-discord-bot -f  # optional live logs
+   ```
+
+If you already cloned the repo under `/root/girls-discord-bot`, you can run `make update-service` from that directory to execute the same refresh steps in one go.
 If you expose the HTTP health probe beyond localhost, adjust `HEALTH_HOST`/`HEALTH_PORT`, open the firewall as needed, and point your external monitor at `/healthz`. This listener is independent of any other bots you run, so use a distinct port when required.
 
 The bot’s health checks run entirely through Discord (`!health`, `/healthcheck`), so no HTTP port or firewall configuration is required.
 
-## Formatting of Replies
+## Transcript Formatting
 
 Responses look like the following:
 
 ```
 > hello team, quick update on today...
-
-Abrège Girl: 😏 sure, nothing says urgency like this bedtime story.
+> don't forget to file your expense reports
 ```
 
-The transcript stays quoted for legibility, and the summary sticks to a single cynical line with at least one emoji.
+The transcript stays quoted for legibility, making it easy to copy without adding extra Discord chatter.
 
 ## Development
 

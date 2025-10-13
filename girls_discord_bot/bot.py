@@ -13,8 +13,6 @@ from girls_discord_bot.services.transcription import (
     TranscriptionError,
 )
 from girls_discord_bot.services.health import HealthServer
-from girls_discord_bot.services.summary import OpenAISummarizer, Summary, SummaryError
-
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +34,6 @@ class VoiceTranscriptBot(discord.Client):
 
         super().__init__(intents=intents)
         self.transcriber = OpenAITranscriber()
-        self.summarizer = OpenAISummarizer()
         self.tree = app_commands.CommandTree(self)
         self.health_server = HealthServer(
             host=settings.health_host,
@@ -142,15 +139,8 @@ class VoiceTranscriptBot(discord.Client):
                 )
                 return
 
-        summary: Summary | None = None
-        try:
-            summary = await self.summarizer.summarize(transcript.text)
-        except SummaryError as exc:
-            log.warning("Summary error for message %s: %s", message.id, exc)
-
         formatted_message = self._build_transcript_message(
             transcript=transcript,
-            summary=summary,
         )
         log.info(
             "Posting transcript for message %s attachment %s",
@@ -168,17 +158,9 @@ class VoiceTranscriptBot(discord.Client):
         self,
         *,
         transcript: Transcript,
-        summary: Summary | None,
     ) -> str:
         quote = _format_block_quote(transcript.text)
-        parts = [quote]
-
-        if summary:
-            parts.append(f"Abrège Girl: {summary.text}")
-        else:
-            parts.append("Abrège Girl: 🤷‍♀️ impossible de résumer ton chef-d'œuvre inaudible.")
-
-        return "\n".join(parts)
+        return quote
 
     async def close(self) -> None:
         await self.health_server.stop()
