@@ -21,15 +21,16 @@ pub const DOWNLOAD_TIMEOUT_MS: u64 = 30_000;
 /// The CDN allow-list (§7.2). With `DEV_ALLOW_OVERRIDES`, local `http://127.0.0.1` and
 /// `http://localhost` URLs are accepted too, so `tools/fake_apis.py` can serve attachments.
 pub fn url_allowed(cfg: &Config, url: &str) -> bool {
-    if cdn_url_allowed(url) {
-        return true;
-    }
-    cfg.dev_allow_overrides
-        && parse_url(url).is_some_and(|p| {
-            p.scheme.eq_ignore_ascii_case("http")
-                && p.userinfo.is_none()
-                && matches!(p.host, "127.0.0.1" | "localhost")
-        })
+    cdn_url_allowed(url) || (cfg.dev_allow_overrides && dev_local_url(url))
+}
+
+/// `http://127.0.0.1…` or `http://localhost…` without userinfo (local fakes; dev overrides only).
+pub fn dev_local_url(url: &str) -> bool {
+    parse_url(url).is_some_and(|p| {
+        p.scheme.eq_ignore_ascii_case("http")
+            && p.userinfo.is_none()
+            && matches!(p.host, "127.0.0.1" | "localhost")
+    })
 }
 
 fn net_failure(e: &NetError) -> WorkFailure {

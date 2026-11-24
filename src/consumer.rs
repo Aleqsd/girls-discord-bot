@@ -856,6 +856,13 @@ enum FirstStep {
     Nothing,
 }
 
+/// Stops a CDN download started by the joined first step when the typing check ends the job.
+fn cancel_first(first: &FirstStep) {
+    if let FirstStep::Audio(Ok(Audio::Open(resp))) = first {
+        resp.cancel();
+    }
+}
+
 fn openai_available(run: &Run<'_>, ctx: &Ctx, att: &AttachmentJob, shadow: bool) -> bool {
     if shadow {
         return false;
@@ -971,9 +978,13 @@ async fn transcribe(
             Err(_) => TypingResult::Failed,
         };
         match classify_typing(typing) {
-            TypingAction::TokenRejected => return (Err(Failure::TokenRejected), usage),
+            TypingAction::TokenRejected => {
+                cancel_first(&first);
+                return (Err(Failure::TokenRejected), usage);
+            }
             TypingAction::Forbidden { status, code } => {
-                return (Err(Failure::Forbidden { status, code }), usage)
+                cancel_first(&first);
+                return (Err(Failure::Forbidden { status, code }), usage);
             }
             TypingAction::Proceed { .. } => {}
         }

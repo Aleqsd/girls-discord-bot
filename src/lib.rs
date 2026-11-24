@@ -74,9 +74,11 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
 
 /// F8: `/kick` the gateway object (it re-arms its alarm when needed) and post the optional alert.
 async fn cron(event: &ScheduledEvent, env: &Env) {
-    let _cfg = env::config(env);
+    let cfg = env::config(env);
     let webhook = env::secret(env, "ALERT_WEBHOOK_URL").filter(|url| {
-        let ok = alert_webhook_allowed(url);
+        // A local webhook (tools/fake_apis.py) is accepted only with DEV_ALLOW_OVERRIDES.
+        let ok =
+            alert_webhook_allowed(url) || (cfg.dev_allow_overrides && media::dev_local_url(url));
         if !ok {
             log::error("\u{1F6D1} ALERT_WEBHOOK_URL is not a Discord webhook URL; ignored");
         }
