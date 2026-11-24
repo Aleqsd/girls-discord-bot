@@ -73,10 +73,34 @@ everything else is French (unchanged from the Python bot).
 
 Caps far above normal use protect the shared account: 500 automatic attachments/day, 40 per author/day,
 100 Transcrire/day, 100 health replies/day and 60 OpenAI audio minutes/day (`0` disables a cap).
-OpenAI minutes count the duration OpenAI reports when it reports one; otherwise a voice message counts its
-`duration_secs` but never less than its size at Discord's 32 kbps voice bitrate (the uploader sets
-`duration_secs`), and any other audio file counts its size at 128 kbps, at least one minute. Spend already
-reported to the Durable Object is never counted twice.
+
+Before a file goes to OpenAI, its cost in audio minutes is estimated, and the file is refused (`S5` +
+`S10`) when today's spend plus that estimate would pass the cap:
+
+- the duration Whisper measured, when Workers AI ran first;
+- otherwise the duration the file's **container states**, read without decoding from its first 64 KiB and,
+  for formats that keep their length elsewhere, its last 64 KiB or one box (at most 3 Range requests):
+  Ogg (Opus, Vorbis, FLAC, Speex) last granule, MP3 Xing/Info/VBRI frame count or frame sizes, WAV,
+  FLAC `STREAMINFO`, MP4/M4A `mvhd`, WebM `Duration` or last cluster, ADTS and AMR frame sizes;
+- floors: a voice message never counts less than its size at Discord's 32 kbps voice bitrate (the uploader
+  sets `duration_secs`); any other file never less than one minute, nor than its size at 128 kbps when the
+  duration comes from headers an uploader could forge (every format but PCM WAV); a file whose container
+  states no duration counts its size at 32 kbps.
+
+A 10 MB Opus file at 6 kbps therefore counts its 3.7 h (refused), a 15 MB MP3 at 128 kbps its 15.6 min.
+After the call, the duration OpenAI reports (`"usage":{"type":"duration",…}`) replaces the estimate. Spend
+already reported to the Durable Object is never counted twice.
+
+**Residual (forged headers).** Container headers are not checked against the audio itself, which would
+mean downloading and parsing the whole file. A file whose headers claim a short duration while its audio
+is long (very low bitrate, or silence that compresses to almost nothing) counts only the 128 kbps floor:
+a 10 MB file counts 10.4 min. If OpenAI then bills the real length and reports no duration usage, the cap
+can be overshot about 21× for 6 kbps Opus (≈ 21 h ≈ $5.7 of `gpt-transcribe` per day at the 60 min
+default), and more for silence-compressed audio, bounded only by `MAX_AUDIO_BYTES` and what OpenAI accepts
+in one request. With duration usage, each answer corrects the day's total, so only files already in flight
+(≤ 4 concurrent runs) overshoot. `gpt-transcribe`'s `usage` shape is not documented: the Worker logs it as
+`🧾 OpenAI transcription usage: …` (at most hourly), checked in the provider check (step 1) and the first
+`.mp3` smoke test below.
 
 ## Discord application settings
 
@@ -174,7 +198,10 @@ Deploys are local (`make deploy`, i.e. `wrangler deploy`); CI only builds and dr
    `ssh ovh "sudo grep 'Posting transcript' /root/girls-discord-bot/logs/bot.log | cut -c1-10 | sort | uniq -c | tail -14"`.
 1. **Provider check** (optional, a few cents): put a real `OPENAI_API_KEY` in `.dev.vars`, temporarily add
    `"ai": { "binding": "AI" }` to `wrangler.dev.jsonc`, run `make dev` with `WAI_ENABLED=true`, inject voice
-   events pointing at your own uploads; try `WHISPER_AUDIO_INPUT=stream`.
+   events pointing at your own uploads; try `WHISPER_AUDIO_INPUT=stream`. Send one real `.mp3` to
+   `gpt-transcribe` (`file` event with `WAI_ENABLED=false`) and note the `🧾 OpenAI transcription usage: …`
+   line: `{"seconds":…,"type":"duration"}` means the audio-minutes cap counts billed durations (residual
+   above limited to files in flight); any other shape leaves it with the estimates.
 2. **Resources and secrets** (once):
 
    ```sh
@@ -205,7 +232,8 @@ Deploys are local (`make deploy`, i.e. `wrangler deploy`); CI only builds and dr
       text: in shadow mode the Worker posts nothing);
    4. `PUT /admin/discord/commands` (after the VPS stopped, so its sync cannot delete `Transcrire`);
    5. smoke tests in a private channel: `!health`, `/healthcheck`, voice notes of 10 s / 40 s / 3 min, a DM, a
-      thread, an `.mp3`, a spoiler file, Transcrire (on a transcribed message, an old one, a text, a forward).
+      thread, an `.mp3` (its `⏱️` line states the MP3's duration; record the `🧾` usage line if step 1 was
+      skipped), a spoiler file, Transcrire (on a transcribed message, an old one, a text, a forward).
 7. **Alerting** (optional): create a channel webhook, `npx wrangler secret put ALERT_WEBHOOK_URL`.
 
 ## Monitoring and alerting

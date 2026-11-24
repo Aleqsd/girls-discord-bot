@@ -29,7 +29,7 @@
   Object aborts the object (`panic_abort.rs`); in the consumer it is a crash handled by the crash policy.
 - Never hold a `RefCell` borrow across an `.await`. Durable Object SQL is synchronous; statements that must be
   atomic (claim + outbox + usage) run in one synchronous turn with no `.await` in between.
-- Every log line starts with its emoji (`✅ 🔌 🆔 🔁 💓 🔒 🛑 🛬 🙈 ⏭️ 🧩 🚦 🧱 📮 📊 🧹 📤 🎙️ 👻 🧪 ⚠️ ❌ 📝 💥 🧯 ♻️ 🪦 🩺 📬 📣`)
+- Every log line starts with its emoji (`✅ 🔌 🆔 🔁 💓 🔒 🛑 🛬 🙈 ⏭️ 🧩 🚦 🧱 📮 📊 🧹 📤 🎙️ 👻 🧪 ⚠️ ❌ 📝 💥 🧯 ♻️ 🪦 🩺 📬 📣 ⏱️ 🧾`)
   and goes through `src/log.rs` (gated by `LOG_LEVEL`).
 - **Privacy**: never log transcripts, summaries, interaction tokens, secrets, signed CDN URLs or job bodies.
   Filenames, IDs, lengths and durations are fine.
