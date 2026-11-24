@@ -200,6 +200,41 @@ pub fn decide_menu_claim(
     }
 }
 
+/// Suffix of the lease of a Transcrire job sent straight to the queue after `/claim` timed out (F5
+/// step 5). The Worker cannot cancel that `/claim`: when the DO still processes it, its job owns the
+/// interaction's lease and the direct copy stands down at `/progress` instead of running twice.
+pub const DIRECT_LEASE_SUFFIX: &str = ":direct";
+
+/// Lease of the direct copy of a menu job whose lease is `interaction_lease`.
+pub fn direct_lease(interaction_lease: &str) -> String {
+    format!("{interaction_lease}{DIRECT_LEASE_SUFFIX}")
+}
+
+/// True when `direct` is the direct-copy lease of the same interaction as `interaction_lease`.
+pub fn is_direct_copy_of(direct: &str, interaction_lease: &str) -> bool {
+    direct
+        .strip_suffix(DIRECT_LEASE_SUFFIX)
+        .is_some_and(|base| base == interaction_lease)
+}
+
+/// `/claim` for the menu job of lease `lease`: the §6.2 rule, except that a row already claimed by
+/// this interaction's direct copy (the Worker gave up waiting for this very `/claim`) is never
+/// claimed a second time; it answers like a running or finished job.
+pub fn decide_claim(
+    existing: Option<&ClaimRow>,
+    lease: &str,
+    now_ms: i64,
+    menu_cap_reached: bool,
+) -> MenuClaim {
+    match existing {
+        Some(row) if is_direct_copy_of(&row.lease, lease) => match row.link() {
+            Some(link) if row.state == ClaimState::Posted => MenuClaim::Done { link },
+            _ => MenuClaim::InProgress,
+        },
+        _ => decide_menu_claim(existing, now_ms, menu_cap_reached),
+    }
+}
+
 /// The row a menu claim (or a late claim) upserts: new lease, `pending`, progress reset.
 pub fn menu_claim_row(message_id: &str, lease: &str, now_ms: i64) -> ClaimRow {
     ClaimRow {
@@ -302,6 +337,16 @@ pub fn decide_progress(
             } else {
                 progress(ProgressResult::Ok, None, ProgressWrite::Refresh)
             }
+        }
+        // The DO also processed the `/claim` this direct copy replaced: that job answers the same
+        // interaction, so the copy stops silently (no N3 over that job's `@original`). A dead claim
+        // (pending, stale) is still taken over below.
+        Some(row)
+            if req.unclaimed
+                && is_direct_copy_of(&req.lease, &row.lease)
+                && (row.state != ClaimState::Pending || row.is_fresh_pending(now_ms)) =>
+        {
+            progress(ProgressResult::Skip, None, ProgressWrite::None)
         }
         _ if req.unclaimed => match decide_menu_claim(existing, now_ms, menu_cap_reached) {
             MenuClaim::Claimed => progress(

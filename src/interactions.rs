@@ -3,7 +3,7 @@
 //! (inline, reflects the gateway) and the `Transcrire` message command (claim → deferred answer).
 
 use futures_util::StreamExt;
-use girls_core::claims::{ClaimRequest, ClaimResponse};
+use girls_core::claims::{direct_lease, ClaimRequest, ClaimResponse};
 use girls_core::config::Config;
 use girls_core::health::HealthAnswer;
 use girls_core::hex::{hex_decode_array, signed_message};
@@ -134,6 +134,10 @@ pub async fn handle(mut req: Request, env: &Env, cfg: &Config, _ctx: &Context) -
 }
 
 /// F5 step 5: DO `/claim`; when the store does not answer in time, enqueue directly (`unclaimed`).
+///
+/// The timed-out `/claim` cannot be cancelled and may still be processed: the direct copy gets its
+/// own lease (`{interaction id}:direct`), so whichever of the two claims second stands down instead
+/// of both running (`decide_progress`, `decide_claim`).
 async fn claim(env: &Env, job: Job) -> Result<Response> {
     let body = serde_json::to_string(&ClaimRequest { job: job.clone() }).unwrap_or_default();
     let answer = gateway_do::call(env, Method::Post, "/claim", Some(body), CLAIM_TIMEOUT_MS)
@@ -146,6 +150,7 @@ async fn claim(env: &Env, job: Job) -> Result<Response> {
     }
     let mut job = job;
     job.unclaimed = true;
+    job.lease = direct_lease(&job.lease);
     // No DO snapshot: the consumer counts all of its isolate's spend of the day against the caps.
     let ctx = Ctx::default();
     let message = MessageBuilder::new(wrap_work(&ctx, &job.to_json()))

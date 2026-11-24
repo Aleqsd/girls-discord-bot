@@ -1,10 +1,11 @@
 //! Claims, leases and idempotency (§9.6 row `claims`): every row of design §6.2 and §6.3.
 
 use girls_core::claims::{
-    apply_complete, auto_claim_row, decide_auto_claim, decide_menu_claim, decide_progress,
-    final_state, menu_claim_row, message_link, AutoClaim, ClaimResponse, ClaimResult, ClaimRow,
-    ClaimState, CompleteRequest, MenuClaim, Phase, ProgressRequest, ProgressResult, ProgressWrite,
-    CLAIM_STALE_MS, OUTCOME_FAILED, OUTCOME_PRIVATE, OUTCOME_PUBLIC,
+    apply_complete, auto_claim_row, decide_auto_claim, decide_claim, decide_menu_claim,
+    decide_progress, direct_lease, final_state, is_direct_copy_of, menu_claim_row, message_link,
+    AutoClaim, ClaimResponse, ClaimResult, ClaimRow, ClaimState, CompleteRequest, MenuClaim, Phase,
+    ProgressRequest, ProgressResult, ProgressWrite, CLAIM_STALE_MS, OUTCOME_FAILED,
+    OUTCOME_PRIVATE, OUTCOME_PUBLIC,
 };
 use girls_core::jobs::{AttachmentJob, Job, JobKind, Mode, Origin, ReplyRef, Usage};
 
@@ -502,4 +503,109 @@ fn complete_request_json_round_trip() {
     assert_eq!(cont.index, 1);
     assert!(cont.original_used);
     assert_eq!(cont.first_reply, Some(reply()));
+}
+
+#[test]
+fn direct_copy_lease() {
+    assert_eq!(
+        direct_lease("9200000000000000001"),
+        "9200000000000000001:direct"
+    );
+    assert!(is_direct_copy_of(
+        "9200000000000000001:direct",
+        "9200000000000000001"
+    ));
+    assert!(!is_direct_copy_of(
+        "9200000000000000001",
+        "9200000000000000001"
+    ));
+    assert!(!is_direct_copy_of(
+        "9200000000000000002:direct",
+        "9200000000000000001"
+    ));
+    assert!(!is_direct_copy_of(":direct", "auto"));
+}
+
+/// `/claim` timed out at the Worker but the DO still processed it: its job (lease `iid`) and the
+/// direct copy (lease `iid:direct`) must not both run.
+#[test]
+fn late_claim_and_direct_copy_run_once() {
+    let direct = direct_lease("iid");
+    // The DO processed `/claim` first: the copy stands down silently (no N3 over that job's answer),
+    // whether the claimed job is still running or already finished.
+    for state in [
+        ClaimState::Pending,
+        ClaimState::Posted,
+        ClaimState::Private,
+        ClaimState::Failed,
+    ] {
+        let d = decide_progress(
+            Some(&row(state, "iid", NOW)),
+            &progress(&direct, 0, true),
+            NOW,
+            false,
+        );
+        assert_eq!(
+            (d.response.result, d.write),
+            (ProgressResult::Skip, ProgressWrite::None),
+            "{state:?}"
+        );
+    }
+    // ... unless that claim is dead (pending for more than 15 min): the copy takes over.
+    let d = decide_progress(
+        Some(&row(ClaimState::Pending, "iid", NOW - CLAIM_STALE_MS - 1)),
+        &progress(&direct, 0, true),
+        NOW,
+        false,
+    );
+    assert_eq!(d.response.result, ProgressResult::Ok);
+    match d.write {
+        ProgressWrite::Claim(r) => assert_eq!(r.lease, direct),
+        other => panic!("{other:?}"),
+    }
+    // Another interaction's running job still answers N3 (superseded).
+    let d = decide_progress(
+        Some(&row(ClaimState::Pending, "other", NOW)),
+        &progress(&direct, 0, true),
+        NOW,
+        false,
+    );
+    assert_eq!(d.response.result, ProgressResult::Superseded);
+    // No row: the copy claims late under its own lease; its redelivery matches that row.
+    let d = decide_progress(None, &progress(&direct, 0, true), NOW, false);
+    let ProgressWrite::Claim(late) = d.write else {
+        panic!("{:?}", d.write)
+    };
+    assert_eq!(late.lease, direct);
+    let d = decide_progress(Some(&late), &progress(&direct, 0, true), NOW + 5, false);
+    assert_eq!(
+        (d.response.result, d.write),
+        (ProgressResult::Ok, ProgressWrite::Refresh)
+    );
+    // The `/claim` that arrives after the copy claimed never inserts a second job.
+    assert_eq!(
+        decide_claim(Some(&late), "iid", NOW + 10, false),
+        MenuClaim::InProgress
+    );
+    let mut done = late.clone();
+    done.state = ClaimState::Posted;
+    done.reply = Some(reply());
+    assert_eq!(
+        decide_claim(Some(&done), "iid", NOW + 10, false),
+        MenuClaim::Done {
+            link: reply().link()
+        }
+    );
+    // Other rows follow the §6.2 rule unchanged.
+    assert_eq!(decide_claim(None, "iid", NOW, false), MenuClaim::Claimed);
+    assert_eq!(decide_claim(None, "iid", NOW, true), MenuClaim::Capped);
+    assert_eq!(
+        decide_claim(
+            Some(&row(ClaimState::Pending, "auto", NOW)),
+            "iid",
+            NOW,
+            false
+        ),
+        MenuClaim::InProgress
+    );
 }

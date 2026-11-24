@@ -17,8 +17,8 @@ use girls_core::caps::{
     HourlyGate, UsageToday, FORBIDDEN_CHANNEL_MS, HEALTH_COOLDOWN_MS,
 };
 use girls_core::claims::{
-    apply_complete, decide_menu_claim, decide_progress, menu_claim_row, ClaimRequest,
-    ClaimResponse, CompleteRequest, CompleteResponse, MenuClaim, ProgressRequest, ProgressWrite,
+    apply_complete, decide_claim, decide_progress, menu_claim_row, ClaimRequest, ClaimResponse,
+    CompleteRequest, CompleteResponse, MenuClaim, ProgressRequest, ProgressWrite,
 };
 use girls_core::config::Config;
 use girls_core::gateway::envelope::{
@@ -993,7 +993,7 @@ impl Inner {
         let job = req.job;
         let existing = gateway_sql::get_claim(&self.sql, &job.message_id)?;
         let capped = menu_cap_reached(&self.cfg.caps, self.today.borrow().menu_jobs);
-        let decision = decide_menu_claim(existing.as_ref(), now, capped);
+        let decision = decide_claim(existing.as_ref(), &job.lease, now, capped);
         if decision == MenuClaim::Claimed {
             gateway_sql::upsert_claim(
                 &self.sql,
