@@ -1,23 +1,23 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-
-# Environments
-.env
-.env.*
-!.env.example
-.venv/
-venv/
-ENV/
-env/
-
-# Packaging
+# Rust / Workers
+target/
 build/
 dist/
-*.egg-info/
+.wrangler/
+node_modules/
 
-# VSCode
+# Local secrets and dev-only keys (fake values; never commit them)
+.dev.vars*
+!.dev.vars.example
+.env
+.env.*
+# Dev-only interaction signing seed (core/examples/sign_interaction.rs)
+.dev-interaction-seed
+
+# Python caches of the local tools
+__pycache__/
+*.py[cod]
+
+# Editors
 .vscode/
 
 # OS
@@ -27,12 +27,3 @@ Thumbs.db
 # Logs
 logs/
 *.log
-
-# Rust / Workers
-target/
-.wrangler/
-.dev.vars*
-!.dev.vars.example
-node_modules/
-# Dev-only interaction signing seed (core/examples/sign_interaction.rs)
-.dev-interaction-seed
