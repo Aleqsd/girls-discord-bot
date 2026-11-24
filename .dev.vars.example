@@ -1,0 +1,11 @@
+# Copy to .dev.vars (git ignores it) for `npx wrangler dev -c wrangler.dev.jsonc`.
+# Local development talks to tools/fake_gateway.py and tools/fake_apis.py, which accept any token.
+# NEVER put the production DISCORD_BOT_TOKEN here: a second session with it receives every production event.
+DISCORD_BOT_TOKEN=dev-dummy-token
+# Replace with a real key only for the design section 11.3 step 1 test.
+OPENAI_API_KEY=dev-dummy-key
+ADMIN_TOKEN=dev-admin-token
+# Output of: cargo run -p girls-core --example sign_interaction -- --pubkey
+DISCORD_PUBLIC_KEY=
+# Optional F8 alert webhook. Locally (DEV_ALLOW_OVERRIDES) tools/fake_apis.py can receive it:
+# ALERT_WEBHOOK_URL=http://127.0.0.1:8723/api/webhooks/1/dev-alert

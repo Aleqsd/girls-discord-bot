@@ -1,0 +1,58 @@
+// Production configuration of girls-discord-bot (design section 1.4).
+// Local development uses wrangler.dev.jsonc (a separate Worker name, fakes, no Workers AI).
+{
+  "name": "girls-discord-bot",
+  "main": "build/index.js",                       // worker-build 0.9.0 output
+  "compatibility_date": "2026-10-30",             // newest date the local workerd of wrangler 4.156.0 accepts;
+                                                  // >= 2026-10-01: durable_object_io_tasks_prevent_eviction;
+                                                  // >= 2026-08-04: nodejs_compat on by default (Buffer)
+  "build": {
+    "command": "cargo install -q --locked \"worker-build@0.9.0\" && worker-build --release",
+    "watch_dir": ["src", "core/src"]
+  },
+  "workers_dev": true,
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  "vars": {
+    "DISCORD_APPLICATION_ID": "<Developer Portal > General Information > Application ID>",
+    "DISCORD_PUBLIC_KEY": "<Developer Portal > General Information > Public Key, 64 hex chars>",
+    "GATEWAY_ENABLED": "true",
+    "LOG_LEVEL": "INFO",
+    "DEFAULT_VOICE_LOCALE": "",
+    "MAX_AUDIO_BYTES": "26214400",
+    "WAI_ENABLED": "true",
+    "WAI_TRANSCRIPTION_MODEL": "@cf/openai/whisper-large-v3-turbo",
+    "WAI_SUMMARY_MODEL": "@cf/google/gemma-4-26b-a4b-it",
+    "WHISPER_AUDIO_INPUT": "base64",              // "stream" once section 11.3 step 1 shows it works
+    "WHISPER_MAX_BYTES": "1000000",               // base64 mode; with "stream" set it to MAX_AUDIO_BYTES
+    "WAI_SUMMARY_NEURON_CUTOFF": "8000",
+    "TRANSCRIPTION_MODEL": "gpt-transcribe",      // OpenAI fallback; empty -> default
+    "SUMMARY_MODEL": "gpt-6-luna",                // OpenAI fallback; empty -> default
+    "OPENAI_UPLOAD_MODE": "stream",               // "buffered" only as a contingency (design section 12, risk 8)
+    "DAILY_JOBS_CAP": "500",
+    "AUTHOR_DAILY_JOBS_CAP": "40",
+    "MENU_DAILY_CAP": "100",
+    "HEALTH_DAILY_CAP": "100",
+    "OPENAI_DAILY_AUDIO_MINUTES_CAP": "60"
+  },
+  "secrets": { "required": ["DISCORD_BOT_TOKEN", "OPENAI_API_KEY", "ADMIN_TOKEN"] },
+  "durable_objects": {
+    "bindings": [ { "name": "GATEWAY", "class_name": "Gateway" } ],
+    "code_update_strategy": { "mode": "immediate" }   // the always-active gateway never hibernates, so "deferred"
+                                                      // would only delay the same reset by 300 s
+  },
+  "exports": { "Gateway": { "type": "durable-object", "storage": "sqlite" } },
+  "queues": {
+    "producers": [ { "queue": "girls-transcribe", "binding": "JOBS" } ],
+    "consumers": [ {
+      "queue": "girls-transcribe",
+      "max_batch_size": 1,
+      "max_batch_timeout": 0,
+      "max_retries": 3,                           // 4 deliveries at most; only crashes use them
+      "retry_delay": 10,
+      "max_concurrency": 4,                       // bounds bursts, isolate memory and OpenAI concurrency
+      "dead_letter_queue": "girls-transcribe-dlq" // inspection only, no consumer
+    } ]
+  },
+  "ai": { "binding": "AI" },
+  "triggers": { "crons": ["*/15 * * * *"] }
+}

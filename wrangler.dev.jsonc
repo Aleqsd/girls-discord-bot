@@ -1,0 +1,64 @@
+// Local development configuration (design section 1.5): `npx wrangler dev -c wrangler.dev.jsonc`.
+// A copy of wrangler.jsonc with a separate Worker name (an accidental deploy of this file creates a
+// harmless girls-discord-bot-dev Worker), dev queues, no cron, no secrets block (every key of
+// .dev.vars loads) and no Workers AI binding: Workers AI is always remote and spends real neurons,
+// so local runs keep WAI_ENABLED=false and never open a remote binding.
+// The gateway, Discord REST and OpenAI are tools/fake_gateway.py (8722) and tools/fake_apis.py (8723).
+// NEVER run `wrangler dev --remote` with the gateway enabled: it would create a second always-on
+// Durable Object with real billing.
+{
+  "name": "girls-discord-bot-dev",
+  "main": "build/index.js",
+  "compatibility_date": "2026-10-30",
+  "build": {
+    "command": "cargo install -q --locked \"worker-build@0.9.0\" && worker-build --release",
+    "watch_dir": ["src", "core/src"]
+  },
+  "workers_dev": true,
+  "dev": { "ip": "127.0.0.1", "port": 8721, "inspector_port": 9721, "local_protocol": "http" },
+  "vars": {
+    "DISCORD_APPLICATION_ID": "000000000000000000",
+    // The dev public key is machine-specific: put the output of
+    // `cargo run -p girls-core --example sign_interaction -- --pubkey` in .dev.vars, which overrides this.
+    "DISCORD_PUBLIC_KEY": "",
+    "GATEWAY_ENABLED": "true",
+    "LOG_LEVEL": "DEBUG",
+    "DEFAULT_VOICE_LOCALE": "",
+    "MAX_AUDIO_BYTES": "26214400",
+    "WAI_ENABLED": "false",
+    "WAI_TRANSCRIPTION_MODEL": "@cf/openai/whisper-large-v3-turbo",
+    "WAI_SUMMARY_MODEL": "@cf/google/gemma-4-26b-a4b-it",
+    "WHISPER_AUDIO_INPUT": "base64",
+    "WHISPER_MAX_BYTES": "1000000",
+    "WAI_SUMMARY_NEURON_CUTOFF": "8000",
+    "TRANSCRIPTION_MODEL": "gpt-transcribe",
+    "SUMMARY_MODEL": "gpt-6-luna",
+    "OPENAI_UPLOAD_MODE": "stream",
+    "DAILY_JOBS_CAP": "500",
+    "AUTHOR_DAILY_JOBS_CAP": "40",
+    "MENU_DAILY_CAP": "100",
+    "HEALTH_DAILY_CAP": "100",
+    "OPENAI_DAILY_AUDIO_MINUTES_CAP": "60",
+    "DEV_ALLOW_OVERRIDES": "true",
+    "GATEWAY_URL": "ws://127.0.0.1:8722/?v=10&encoding=json",
+    "DISCORD_API_BASE": "http://127.0.0.1:8723/api/v10",
+    "OPENAI_API_BASE": "http://127.0.0.1:8723/v1"
+  },
+  "durable_objects": {
+    "bindings": [ { "name": "GATEWAY", "class_name": "Gateway" } ],
+    "code_update_strategy": { "mode": "immediate" }
+  },
+  "exports": { "Gateway": { "type": "durable-object", "storage": "sqlite" } },
+  "queues": {
+    "producers": [ { "queue": "girls-dev-transcribe", "binding": "JOBS" } ],
+    "consumers": [ {
+      "queue": "girls-dev-transcribe",
+      "max_batch_size": 1,
+      "max_batch_timeout": 0,
+      "max_retries": 3,
+      "retry_delay": 10,
+      "max_concurrency": 4,
+      "dead_letter_queue": "girls-dev-transcribe-dlq"
+    } ]
+  }
+}
