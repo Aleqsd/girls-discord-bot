@@ -1,0 +1,42 @@
+[workspace]
+members = [".", "core"]
+resolver = "2"
+
+[package]
+name = "girls-discord-bot"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.91"
+publish = false
+description = "Discord voice-message transcription bot on Cloudflare Workers"
+
+[lib]
+crate-type = ["cdylib", "rlib"]          # rlib: native cargo test / clippy
+
+[features]
+test-panic = []                          # dev only: lets the fake gateway's `panic` command reach a panic
+
+[dependencies]
+girls-core = { path = "core" }
+worker = { version = "=0.9.0", features = ["queue"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde-wasm-bindgen = "0.6.5"
+wasm-bindgen = "0.2.130"                 # same as worker 0.9.0
+wasm-bindgen-futures = "0.4.80"
+js-sys = "0.3.107"
+web-sys = { version = "0.3.107", features = ["Crypto", "SubtleCrypto", "CryptoKey", "WorkerGlobalScope",
+  "AbortSignal", "Blob", "BlobPropertyBag", "FormData", "ReadableStream", "WritableStream",
+  "WritableStreamDefaultWriter", "StreamPipeOptions", "Response", "MessageEvent", "CloseEvent"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await-macro"] }
+base64 = "0.22.1"                        # last-resort encoder only
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+# Never `strip = true`: it removes custom sections that worker-build relies on.
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-O3"]                       # ["-O3", "-g"] when a CPU profile with names is needed

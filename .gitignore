@@ -27,3 +27,12 @@ Thumbs.db
 # Logs
 logs/
 *.log
+
+# Rust / Workers
+target/
+.wrangler/
+.dev.vars*
+!.dev.vars.example
+node_modules/
+# Dev-only interaction signing seed (core/examples/sign_interaction.rs)
+.dev-interaction-seed

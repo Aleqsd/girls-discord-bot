@@ -1,0 +1,15 @@
+[package]
+name = "girls-core"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.91"
+publish = false
+description = "Pure decision logic of girls-discord-bot (no Workers, wasm-bindgen, js-sys or web-sys dependency)"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+memchr = "2.8.3"
+
+[dev-dependencies]
+ed25519-dalek = "3.0.0"                  # example and signature-vector tests only
