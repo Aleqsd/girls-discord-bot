@@ -442,6 +442,78 @@ fn log_line() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Bounded work on crafted tails
+// ---------------------------------------------------------------------------------------------
+
+/// `head`, zero filler, then `tail` as the last `TAIL_BYTES` of the file.
+fn with_tail(head: &[u8], tail: &[u8]) -> Vec<u8> {
+    assert_eq!(tail.len() as u64, TAIL_BYTES);
+    let mut file = head.to_vec();
+    file.resize(200_000, 0);
+    file.extend_from_slice(tail);
+    file
+}
+
+#[test]
+fn crafted_ogg_pages_exhaust_the_checksum_budget() {
+    let real = fixture("opus_6k.ogg");
+    let offsets = ogg_page_offsets(&real);
+    let bos = &real[..offsets[1]]; // the OpusHead page (serial of the real stream)
+    let serial = u32::from_le_bytes(real[14..18].try_into().unwrap());
+    // The stream's real last page at the start of the tail window: found when nothing hides it.
+    let last = ogg_page(0x04, 48_000 * 60 + 312, serial, 9, b"\x01\x02\x03");
+    let mut tail = last.clone();
+    tail.resize(TAIL_BYTES as usize, 0);
+    assert_eq!(run(&with_tail(bos, &tail)).0.unwrap().seconds, 60.0);
+    // Behind it, fake page headers that each claim ~60 KB inside the window with a wrong checksum:
+    // checksumming them all would be quadratic; the scan stops once two pages' worth is spent.
+    for k in 0..4 {
+        let at = last.len() + k * 300;
+        tail[at..at + 6].copy_from_slice(b"OggS\0\0");
+        tail[at + 26] = 255;
+        tail[at + 27..at + 27 + 255].fill(235); // 255 × 235 = 59,925 body bytes
+    }
+    const _: () = assert!(4 * (27 + 255 + 255 * 235) > OGG_CRC_BUDGET);
+    let started = std::time::Instant::now();
+    assert_eq!(run(&with_tail(bos, &tail)).0, None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn crafted_matroska_clusters_exhaust_the_element_budget() {
+    let live = fixture("opus_live.webm");
+    let first_cluster = live
+        .windows(4)
+        .position(|w| w == [0x1F, 0x43, 0xB6, 0x75])
+        .unwrap();
+    let head = &live[..first_cluster]; // EBML header, Segment, Info without Duration, Tracks
+                                       // A real last cluster at the start of the tail window: timestamp 5,000 ms, one block at +20 ms.
+    let cluster: &[u8] = &[
+        0x1F, 0x43, 0xB6, 0x75, 0x8B, // Cluster, 11 bytes
+        0xE7, 0x82, 0x13, 0x88, // Timestamp 5000
+        0xA3, 0x85, 0x81, 0x00, 0x14, 0x80, 0x00, // SimpleBlock: track 1, +20, flags, 1 byte
+    ];
+    let mut tail = cluster.to_vec();
+    tail.resize(TAIL_BYTES as usize, 0);
+    assert_eq!(run(&with_tail(head, &tail)).0.unwrap().seconds, 5.02);
+    // Behind it, unknown-size fake clusters hidden inside Void elements: walking each one to the end
+    // of the window would be quadratic; the search stops once the element budget is spent.
+    let unit: &[u8] = &[
+        0xEC, 0x8C, 0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ];
+    let mut at = cluster.len();
+    while at + unit.len() <= tail.len() {
+        tail[at..at + unit.len()].copy_from_slice(unit);
+        at += unit.len();
+    }
+    let fakes = (tail.len() - cluster.len()) / unit.len();
+    assert!(fakes * fakes / 2 > 100 * MKV_ELEMENT_BUDGET);
+    let started = std::time::Instant::now();
+    assert_eq!(run(&with_tail(head, &tail)).0, None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+// ---------------------------------------------------------------------------------------------
 // Robustness
 // ---------------------------------------------------------------------------------------------
 

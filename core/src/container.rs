@@ -51,6 +51,12 @@ pub const MAX_WINDOWS: usize = 3;
 /// Longer durations are clamped to this (a week), which keeps every sum finite.
 pub const MAX_SECONDS: f64 = 7.0 * 86_400.0;
 
+/// Bytes the Ogg tail scan may checksum (two maximal pages).
+pub const OGG_CRC_BUDGET: usize = 131_072;
+/// EBML elements the Matroska last-cluster search may read in the tail (an encoder's last cluster
+/// holds a few hundred blocks).
+pub const MKV_ELEMENT_BUDGET: usize = 20_000;
+
 /// Ogg page header length before the segment table.
 const OGG_HEADER: usize = 27;
 /// `0x02` in an Ogg page's header type: first page of a logical stream.
@@ -376,8 +382,9 @@ struct OggPage<'a> {
     body: &'a [u8],
 }
 
-/// The whole, checksum-valid Ogg page at the start of `b`.
-fn ogg_page(b: &[u8]) -> Option<OggPage<'_>> {
+/// Length of the Ogg page at the start of `b` from its header alone, when the whole page is in `b`
+/// (no checksum yet).
+fn ogg_page_len(b: &[u8]) -> Option<usize> {
     if !b.starts_with(b"OggS") || byte(b, 4)? != 0 {
         return None;
     }
@@ -385,10 +392,17 @@ fn ogg_page(b: &[u8]) -> Option<OggPage<'_>> {
     let table = b.get(OGG_HEADER..OGG_HEADER + segments)?;
     let body_len: usize = table.iter().map(|&s| usize::from(s)).sum();
     let len = OGG_HEADER + segments + body_len;
+    (len <= b.len()).then_some(len)
+}
+
+/// The whole, checksum-valid Ogg page at the start of `b`.
+fn ogg_page(b: &[u8]) -> Option<OggPage<'_>> {
+    let len = ogg_page_len(b)?;
     let page = b.get(..len)?;
     if ogg_crc(page) != u32le(b, 22)? {
         return None;
     }
+    let segments = usize::from(byte(b, 26)?);
     Some(OggPage {
         header_type: byte(b, 5)?,
         granule: u64le(b, 6)?,
@@ -437,20 +451,29 @@ fn ogg(v: &View<'_>) -> Probe {
     let (serial, rate, skip) = some!(audio);
     let tail_start = v.size.saturating_sub(v.limits.tail);
     let tail = take!(v.to_end(tail_start));
-    let finder = memmem::Finder::new(b"OggS");
+    // The stream's last page, searched from the end: an encoder's file needs one or two checksums,
+    // and the budget keeps crafted data full of fake page headers from making the scan quadratic
+    // (running out only means no duration, i.e. the conservative estimate).
+    let finder = memmem::FinderRev::new(b"OggS");
+    let mut budget = OGG_CRC_BUDGET;
     let mut granule: Option<u64> = None;
-    let mut at = 0usize;
-    while let Some(found) = tail.get(at..).and_then(|rest| finder.find(rest)) {
-        let start = at + found;
-        match tail.get(start..).and_then(ogg_page) {
-            Some(page) => {
-                // -1 marks a page on which no packet ends.
-                if page.serial == serial && page.granule != u64::MAX {
-                    granule = Some(page.granule);
-                }
-                at = start + page.len;
+    for start in finder.rfind_iter(tail) {
+        let Some(rest) = tail.get(start..) else {
+            break;
+        };
+        let Some(len) = ogg_page_len(rest) else {
+            continue;
+        };
+        if len > budget {
+            break;
+        }
+        budget -= len;
+        if let Some(page) = ogg_page(rest) {
+            // -1 marks a page on which no packet ends.
+            if page.serial == serial && page.granule != u64::MAX {
+                granule = Some(page.granule);
+                break;
             }
-            None => at = start + 1,
         }
     }
     let samples = some!(granule).saturating_sub(skip);
@@ -1036,8 +1059,9 @@ fn block_timestamp(data: &[u8]) -> Option<i64> {
     u16be(data, len).map(|t| i64::from(t as i16))
 }
 
-/// Cluster timestamp plus its largest block timestamp, for the cluster starting at `b`.
-fn cluster_ticks(b: &[u8]) -> Option<u64> {
+/// Cluster timestamp plus its largest block timestamp, for the cluster starting at `b`. Each child
+/// read takes one unit of `budget`; running out gives no answer (a partial walk could under-count).
+fn cluster_ticks(b: &[u8], budget: &mut usize) -> Option<u64> {
     let cluster = element(b)?;
     if cluster.id != MKV_CLUSTER {
         return None;
@@ -1049,10 +1073,8 @@ fn cluster_ticks(b: &[u8]) -> Option<u64> {
         .map_or(b.len(), |e| e.min(b.len()));
     let mut off = cluster.header;
     let (mut base, mut latest) = (None, 0i64);
-    for _ in 0..100_000 {
-        if off >= end {
-            break;
-        }
+    while off < end {
+        *budget = budget.checked_sub(1)?;
         let Some(e) = b.get(off..end).and_then(element) else {
             break;
         };
@@ -1119,12 +1141,22 @@ fn matroska(v: &View<'_>) -> Probe {
     if let Some(d) = duration.filter(|d| d.is_finite() && *d > 0.0) {
         return done(Container::Matroska, d * ns_per_tick / 1e9, Trust::Claimed);
     }
-    // No duration (live recordings, MediaRecorder): the last cluster in the tail.
+    // No duration (live recordings, MediaRecorder): the last cluster in the tail. The element budget
+    // keeps crafted data full of fake cluster IDs from making the search quadratic.
     let tail = take!(v.to_end(v.size.saturating_sub(v.limits.tail)));
     let finder = memmem::FinderRev::new(&[0x1F, 0x43, 0xB6, 0x75]);
-    let ticks = some!(finder
-        .rfind_iter(tail)
-        .find_map(|at| tail.get(at..).and_then(cluster_ticks)));
+    let mut budget = MKV_ELEMENT_BUDGET;
+    let mut ticks = None;
+    for at in finder.rfind_iter(tail) {
+        if budget == 0 {
+            break;
+        }
+        if let Some(t) = tail.get(at..).and_then(|b| cluster_ticks(b, &mut budget)) {
+            ticks = Some(t);
+            break;
+        }
+    }
+    let ticks = some!(ticks);
     done(
         Container::Matroska,
         ticks as f64 * ns_per_tick / 1e9,
