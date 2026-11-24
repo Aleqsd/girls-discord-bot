@@ -370,3 +370,25 @@ fn spoiler_wrapping_with_splitting() {
         .collect();
     assert_eq!(words(&rejoined.join(" ")), words(&text));
 }
+
+#[test]
+fn long_single_line_transcripts_render_in_linear_time() {
+    // OpenAI and Whisper return one paragraph without newlines; a 2 h upload is ~150k characters.
+    // Each step reads at most one chunk of the line and the first pass stops at the 9th chunk, so
+    // even 2M characters render quickly (the old rescan of the whole rest was quadratic).
+    let text = "garde-moi une place près de la fenêtre s'il te plaît ".repeat(40_000);
+    assert!(text.chars().count() > 2_000_000);
+    let started = std::time::Instant::now();
+    let chunks = render_chunks(&text, &SummaryState::Failed, false);
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs_f64() < 3.0, "{elapsed:?}");
+    assert_eq!(chunks.len(), MAX_TRANSCRIPT_CHUNKS + 1); // 8 transcript chunks + the summary line
+    assert!(chunks[MAX_TRANSCRIPT_CHUNKS - 1].ends_with(&format!("\n{N6_TRUNCATED}")));
+    assert_eq!(chunks[MAX_TRANSCRIPT_CHUNKS], S8_SUMMARY_UNAVAILABLE);
+    for c in &chunks {
+        assert!(utf16_len(c) <= MESSAGE_LIMIT);
+    }
+    // The same text with a spoiler.
+    let chunks = render_chunks(&text, &SummaryState::NotRequested, true);
+    assert_eq!(chunks.len(), MAX_TRANSCRIPT_CHUNKS);
+}

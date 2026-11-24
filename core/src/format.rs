@@ -116,6 +116,20 @@ fn char_width(c: char, spoiler: bool) -> usize {
     }
 }
 
+/// [`piece_width`] that stops counting past `cap`: a wider piece reports `cap + 1`. Each step of
+/// `place_line` then reads at most one chunk's worth of the line, so a long single-line transcript
+/// renders in linear time.
+fn piece_width_capped(content: &str, spoiler: bool, cap: usize) -> usize {
+    let mut width = piece_overhead(spoiler);
+    for c in content.chars() {
+        width += char_width(c, spoiler);
+        if width > cap {
+            return cap + 1;
+        }
+    }
+    width
+}
+
 /// Longest prefix of `text` that ends right before a whitespace character and whose (escaped) width
 /// fits `budget`. Returns `(piece_end, rest_start)` byte offsets; `None` when even the first word
 /// does not fit.
@@ -214,7 +228,13 @@ impl Chunker {
         }
         self.chunks.push(std::mem::take(&mut self.cur));
         self.cur_units = 0;
-        if self.truncating && self.chunks.len() >= MAX_TRANSCRIPT_CHUNKS {
+        // The truncating pass keeps 8 chunks; the first pass only has to tell whether a 9th exists.
+        let keep = if self.truncating {
+            MAX_TRANSCRIPT_CHUNKS
+        } else {
+            MAX_TRANSCRIPT_CHUNKS + 1
+        };
+        if self.chunks.len() >= keep {
             self.stopped = true;
         }
     }
@@ -238,7 +258,8 @@ impl Chunker {
         let mut rest = content;
         // Every iteration returns, flushes a non-empty chunk, or consumes at least one character.
         while !rest.is_empty() && !self.stopped {
-            let width = piece_width(rest, spoiler);
+            // Compared only with limits ≤ MESSAGE_LIMIT, so counting further is wasted work.
+            let width = piece_width_capped(rest, spoiler, MESSAGE_LIMIT);
             if width <= self.room() {
                 let piece = format_piece(rest, spoiler);
                 self.push(&piece, width);
