@@ -251,6 +251,30 @@ pub struct TranscriptionReply {
     /// The audio duration OpenAI billed, when it reports duration-based usage
     /// (`"usage":{"type":"duration","seconds":…}`); token-based usage carries none.
     pub billed_seconds: Option<f64>,
+    /// The `usage` object as compact JSON (keys sorted, at most [`USAGE_LOG_MAX_CHARS`] characters),
+    /// for the usage-shape log: `gpt-transcribe`'s shape is not documented.
+    pub usage: Option<String>,
+}
+
+/// Longest `usage` rendering kept for the log.
+pub const USAGE_LOG_MAX_CHARS: usize = 300;
+
+/// `🧾 OpenAI transcription usage: {json}` or `🧾 OpenAI transcription answer carries no usage`
+/// (INFO, hourly). Only a `{"type":"duration",…}` usage lets the audio-minutes cap count the billed
+/// duration; any other shape leaves it with the estimate.
+pub fn usage_log(usage: Option<&str>) -> String {
+    match usage {
+        Some(u) => format!("\u{1F9FE} OpenAI transcription usage: {u}"),
+        None => "\u{1F9FE} OpenAI transcription answer carries no usage".to_owned(),
+    }
+}
+
+fn usage_json(usage: Option<&serde_json::Value>) -> Option<String> {
+    let json = serde_json::to_string(usage?).ok()?;
+    Some(match json.char_indices().nth(USAGE_LOG_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", json.get(..cut).unwrap_or_default()),
+        None => json,
+    })
 }
 
 #[derive(Deserialize)]
@@ -282,6 +306,7 @@ pub fn parse_transcription_reply(json: &str) -> Result<TranscriptionReply, Strin
     Ok(TranscriptionReply {
         text,
         billed_seconds: billed_seconds(body.usage.as_ref()),
+        usage: usage_json(body.usage.as_ref()),
     })
 }
 

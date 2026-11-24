@@ -244,3 +244,40 @@ fn transcription_billed_duration() {
     }
     assert!(parse_transcription_reply("<html>").is_err());
 }
+
+#[test]
+fn transcription_usage_shape_is_logged() {
+    let reply = |json: &str| parse_transcription_reply(json).unwrap();
+    let duration = reply(r#"{"text":"a","usage":{"type":"duration","seconds":42.5}}"#);
+    // Compact JSON, keys sorted.
+    assert_eq!(
+        duration.usage.as_deref(),
+        Some(r#"{"seconds":42.5,"type":"duration"}"#)
+    );
+    assert_eq!(
+        usage_log(duration.usage.as_deref()),
+        "\u{1F9FE} OpenAI transcription usage: {\"seconds\":42.5,\"type\":\"duration\"}"
+    );
+    let tokens = reply(
+        r#"{"text":"a","usage":{"type":"tokens","input_tokens":120,"input_token_details":{"audio_tokens":100}}}"#,
+    );
+    assert_eq!(
+        tokens.usage.as_deref(),
+        Some(r#"{"input_token_details":{"audio_tokens":100},"input_tokens":120,"type":"tokens"}"#)
+    );
+    for json in [r#"{"text":"a"}"#, r#"{"text":"a","usage":null}"#] {
+        let r = reply(json);
+        assert_eq!(r.usage, None, "{json}");
+        assert_eq!(
+            usage_log(r.usage.as_deref()),
+            "\u{1F9FE} OpenAI transcription answer carries no usage"
+        );
+    }
+    // A huge or odd usage value is cut for the log (never the transcript).
+    let long = format!(r#"{{"text":"a","usage":{{"note":"{}"}}}}"#, "é".repeat(500));
+    let r = reply(&long);
+    let usage = r.usage.unwrap();
+    assert_eq!(usage.chars().count(), USAGE_LOG_MAX_CHARS + 1);
+    assert!(usage.ends_with('…'));
+    assert_eq!(r.text, TranscriptionText::Text("a".to_owned()));
+}

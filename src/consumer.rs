@@ -19,7 +19,7 @@ use girls_core::jobs::{
     spend_key, wrap_work, AttachmentJob, Ctx, Delivery, Envelope, Job, JobKind, Origin, PostCont,
     PostContent, ReplyRef, Usage, MAX_POST_TRIES, MAX_TRIES,
 };
-use girls_core::openai::{summary_failed_log, TranscriptionText};
+use girls_core::openai::{summary_failed_log, usage_log, TranscriptionText};
 use girls_core::outcome::{
     classify_failure, classify_typing, crash_action, crashed_log, forbidden_channel_log,
     gave_up_log, host_not_allowed_log, menu_notice_after_public_stop, menu_target, not_audio_log,
@@ -1259,6 +1259,11 @@ async fn transcribe_rest(
         )
         .await;
     let ms = now_ms() - started;
+    if let Ok(reply) = &outcome.result {
+        if gate_allows("openai-usage") {
+            log::info(usage_log(reply.usage.as_deref()));
+        }
+    }
     // Billed: the duration OpenAI reports (else the estimate) for an answer, plus the estimate for
     // each attempt that ended without an HTTP status (OpenAI may have processed it).
     let answered = outcome
