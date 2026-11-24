@@ -73,6 +73,10 @@ everything else is French (unchanged from the Python bot).
 
 Caps far above normal use protect the shared account: 500 automatic attachments/day, 40 per author/day,
 100 Transcrire/day, 100 health replies/day and 60 OpenAI audio minutes/day (`0` disables a cap).
+OpenAI minutes count the duration OpenAI reports when it reports one; otherwise a voice message counts its
+`duration_secs` but never less than its size at Discord's 32 kbps voice bitrate (the uploader sets
+`duration_secs`), and any other audio file counts its size at 128 kbps, at least one minute. Spend already
+reported to the Durable Object is never counted twice.
 
 ## Discord application settings
 
@@ -147,8 +151,9 @@ curl "http://127.0.0.1:8722/control?cmd=voice"                   # a voice MESSA
   `reply-voice`, `forward`, `interaction`, `reconnect`, `invalid true|false`, `close <code>`, `drop`,
   `zombie on|off`, `flood <n>`, `panic`; `GET :8722/state` shows the counters.
 - Fake API commands (stdin or `GET :8723/_control?cmd=…`): `inject 429 [seconds|nojson]`, `inject 403 [code]`,
-  `inject 500`, `inject 401`, `inject pass`, `inject openai <status>`, `transcript short|long|empty|<text>`;
-  `GET :8723/_requests` lists what it received.
+  `inject 500`, `inject 401`, `inject pass`, `inject openai <status>`, `transcript short|long|empty|<text>`,
+  `usage off|auto|<seconds>` (duration-based `usage` in transcription answers); `GET :8723/_requests` lists
+  what it received.
 - Interactions: `cargo run -p girls-core --example sign_interaction -- <body.json> --curl http://127.0.0.1:8721/interactions`
   prints a signed curl command (fixtures in `core/tests/fixtures/interaction_*.json`).
 - Cron: `curl "http://127.0.0.1:8721/__scheduled?cron=*/15+*+*+*+*"` (`make dev` passes `--test-scheduled`).

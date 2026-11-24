@@ -244,19 +244,50 @@ pub enum TranscriptionText {
     Empty,
 }
 
+/// A `/audio/transcriptions` answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptionReply {
+    pub text: TranscriptionText,
+    /// The audio duration OpenAI billed, when it reports duration-based usage
+    /// (`"usage":{"type":"duration","seconds":…}`); token-based usage carries none.
+    pub billed_seconds: Option<f64>,
+}
+
 #[derive(Deserialize)]
 struct TranscriptionBody<'a> {
     #[serde(borrow, default, deserialize_with = "opt_cow")]
     text: Option<std::borrow::Cow<'a, str>>,
+    /// Kept loose: a usage shape the bot does not know never fails the transcript.
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
 }
 
-/// Parses `{"text": …}` from `/audio/transcriptions`.
-pub fn parse_transcription(json: &str) -> Result<TranscriptionText, String> {
+fn billed_seconds(usage: Option<&serde_json::Value>) -> Option<f64> {
+    let usage = usage?.as_object()?;
+    match usage.get("type").and_then(serde_json::Value::as_str) {
+        None | Some("duration") => {}
+        Some(_) => return None,
+    }
+    let seconds = usage.get("seconds")?.as_f64()?;
+    (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
+}
+
+/// Parses `{"text": …, "usage": …}` from `/audio/transcriptions`.
+pub fn parse_transcription_reply(json: &str) -> Result<TranscriptionReply, String> {
     let body: TranscriptionBody<'_> = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    Ok(match body.text.as_deref().map(py_strip) {
+    let text = match body.text.as_deref().map(py_strip) {
         Some(t) if !t.is_empty() => TranscriptionText::Text(t.to_owned()),
         _ => TranscriptionText::Empty,
+    };
+    Ok(TranscriptionReply {
+        text,
+        billed_seconds: billed_seconds(body.usage.as_ref()),
     })
+}
+
+/// Parses the text of a `/audio/transcriptions` answer.
+pub fn parse_transcription(json: &str) -> Result<TranscriptionText, String> {
+    parse_transcription_reply(json).map(|r| r.text)
 }
 
 /// A `Retry-After` header honoured in-invocation (≤ 5 s), in ms.

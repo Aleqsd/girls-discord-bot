@@ -5,8 +5,8 @@
 use futures_util::future::join;
 use girls_core::config::UploadMode;
 use girls_core::openai::{
-    parse_transcription, responses_output_text, retry_after_ms, summary_body,
-    transcription_failed_log, upload_plan, TranscriptionText, UploadPlan, MODELS_PATH,
+    parse_transcription_reply, responses_output_text, retry_after_ms, summary_body,
+    transcription_failed_log, upload_plan, TranscriptionReply, UploadPlan, MODELS_PATH,
     RESPONSES_PATH, TRANSCRIPTIONS_PATH,
 };
 use girls_core::outcome::{openai_retryable, WorkFailure};
@@ -48,8 +48,28 @@ enum AttemptError {
         status: u16,
         retry_after: Option<String>,
     },
+    /// Nothing complete reached OpenAI (local error, budget, a failed upload body): not billed.
     Network(String),
+    /// The whole request was sent but no HTTP status came back (timeout, network error), or a 2xx
+    /// body could not be read: OpenAI may have processed and billed it.
+    Unsettled(String),
     Work(WorkFailure),
+}
+
+/// The result of one transcription (with its in-invocation retry).
+pub struct TranscribeOutcome {
+    pub result: Result<TranscriptionReply, WorkFailure>,
+    /// Attempts OpenAI may have billed without the bot getting an answer (see
+    /// `AttemptError::Unsettled`); the caller charges the estimate for each.
+    pub unsettled_attempts: u32,
+}
+
+/// A failed fetch whose request body was complete: unsettled unless it was never sent.
+fn sent_fetch_error(e: NetError) -> AttemptError {
+    match e {
+        NetError::Budget => AttemptError::Network(e.to_string()),
+        NetError::Timeout | NetError::Network(_) => AttemptError::Unsettled(e.to_string()),
+    }
 }
 
 enum Prepared {
@@ -82,28 +102,38 @@ impl OpenAi {
     }
 
     /// W9: transcription with one in-invocation retry when the work-phase deadline allows it.
-    /// `Ok(Empty)` is S5 + S11 for the caller.
+    /// An `Empty` text is S5 + S11 for the caller.
     pub async fn transcribe(
         &self,
         input: &TranscribeInput<'_>,
         first: Option<Source>,
         buffer: Option<&js_sys::ArrayBuffer>,
         deadline_ms: i64,
-    ) -> Result<TranscriptionText, WorkFailure> {
+    ) -> TranscribeOutcome {
         let mut source = first;
         let mut attempt = 0u32;
+        let mut unsettled_attempts = 0u32;
         loop {
             attempt += 1;
             let src = source
                 .take()
                 .or_else(|| buffer.map(|b| Source::Buffer(b.clone())));
             let err = match self.transcribe_once(input, src).await {
-                Ok(text) => return Ok(text),
+                Ok(reply) => {
+                    return TranscribeOutcome {
+                        result: Ok(reply),
+                        unsettled_attempts,
+                    }
+                }
                 Err(e) => e,
             };
             let (retryable, wait_ms, failure, what) = match &err {
                 AttemptError::Work(f) => (false, 0, *f, format!("{f:?}")),
                 AttemptError::Network(e) => {
+                    (true, RETRY_WAIT_MS, WorkFailure::OpenAiNetwork, e.clone())
+                }
+                AttemptError::Unsettled(e) => {
+                    unsettled_attempts += 1;
                     (true, RETRY_WAIT_MS, WorkFailure::OpenAiNetwork, e.clone())
                 }
                 AttemptError::Status {
@@ -132,7 +162,10 @@ impl OpenAi {
             if !matches!(err, AttemptError::Work(_)) {
                 log::error(transcription_failed_log(input.filename, &what));
             }
-            return Err(failure);
+            return TranscribeOutcome {
+                result: Err(failure),
+                unsettled_attempts,
+            };
         }
     }
 
@@ -210,7 +243,7 @@ impl OpenAi {
         &self,
         input: &TranscribeInput<'_>,
         source: Option<Source>,
-    ) -> Result<TranscriptionText, AttemptError> {
+    ) -> Result<TranscriptionReply, AttemptError> {
         let prepared = self.prepare(input, source).await?;
         let auth = format!("Bearer {}", self.key);
         let url = self.url(TRANSCRIPTIONS_PATH);
@@ -228,6 +261,7 @@ impl OpenAi {
                     &self.budget,
                 )
                 .await
+                .map_err(sent_fetch_error)
             }
             Prepared::Stream { body, file, _cdn } => {
                 let content_type = body.content_type.clone();
@@ -256,18 +290,20 @@ impl OpenAi {
                 let (resp, fed) = join(upload, feed).await;
                 match (resp, fed) {
                     (Ok(r), Ok(())) => Ok(r),
+                    // An incomplete multipart body is never transcribed.
                     (Ok(r), Err(e)) => {
                         r.cancel();
-                        Err(NetError::Network(format!(
+                        Err(AttemptError::Network(format!(
                             "upload body failed: {}",
                             net::js_error_message(&e)
                         )))
                     }
-                    (Err(e), _) => Err(e),
+                    (Err(e), Ok(())) => Err(sent_fetch_error(e)),
+                    (Err(e), Err(_)) => Err(AttemptError::Network(e.to_string())),
                 }
             }
         };
-        let resp = result.map_err(|e| AttemptError::Network(e.to_string()))?;
+        let resp = result?;
         let status = resp.status();
         if !(200..300).contains(&status) {
             let retry_after = resp.header("retry-after");
@@ -277,11 +313,13 @@ impl OpenAi {
                 retry_after,
             });
         }
+        // From here OpenAI has transcribed (and billed) the file.
         let text = resp
             .text()
             .await
-            .map_err(|e| AttemptError::Network(e.to_string()))?;
-        parse_transcription(&text).map_err(|e| AttemptError::Network(format!("invalid JSON: {e}")))
+            .map_err(|e| AttemptError::Unsettled(e.to_string()))?;
+        parse_transcription_reply(&text)
+            .map_err(|e| AttemptError::Unsettled(format!("invalid JSON: {e}")))
     }
 
     /// W11 fallback: one Responses call plus one retry on 408/409/429/5xx/network (20 s each).

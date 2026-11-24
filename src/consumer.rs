@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 use futures_util::future::{join, select, Either};
 use futures_util::pin_mut;
-use girls_core::caps::{openai_audio_available, HourlyGate};
+use girls_core::caps::{openai_audio_available, spend_today, HourlyGate, SpendLedger, SpendToday};
 use girls_core::claims::{
     CompleteRequest, Phase, ProgressRequest, ProgressResponse, ProgressResult, OUTCOME_FAILED,
     OUTCOME_PRIVATE, OUTCOME_PUBLIC,
@@ -16,8 +16,8 @@ use girls_core::detect::{mime_for, url_host};
 use girls_core::discord_errors::pacing_delay_ms;
 use girls_core::format::{render_chunks, sanitize_summary, summary_requested, SummaryState};
 use girls_core::jobs::{
-    wrap_work, AttachmentJob, Ctx, Delivery, Envelope, Job, JobKind, Origin, PostCont, PostContent,
-    ReplyRef, Usage, MAX_POST_TRIES, MAX_TRIES,
+    spend_key, wrap_work, AttachmentJob, Ctx, Delivery, Envelope, Job, JobKind, Origin, PostCont,
+    PostContent, ReplyRef, Usage, MAX_POST_TRIES, MAX_TRIES,
 };
 use girls_core::openai::{summary_failed_log, TranscriptionText};
 use girls_core::outcome::{
@@ -70,34 +70,36 @@ const RETRY_SEND_FALLBACK_S: u32 = 20;
 thread_local! {
     /// Workers AI quota / paid-only state of this isolate.
     static WAI_STATE: RefCell<WaiIsolateState> = RefCell::new(WaiIsolateState::default());
-    /// Spend added by this isolate since the DO's `ctx` was taken: (UTC day, OpenAI seconds, neurons).
-    static ISOLATE_SPEND: RefCell<(i64, f64, f64)> = const { RefCell::new((0, 0.0, 0.0)) };
+    /// Spend this isolate caused today and when the DO learnt it (F2 W9 "isolate-local additions").
+    static LEDGER: RefCell<SpendLedger> = RefCell::new(SpendLedger::default());
     /// Once-per-hour log gates (OpenAI cap, forbidden channels).
     static LOG_GATE: RefCell<HourlyGate> = RefCell::new(HourlyGate::default());
 }
 
-fn isolate_spend(now: i64) -> (f64, f64) {
-    let day = girls_core::caps::day_index(now);
-    ISOLATE_SPEND.with(|s| {
-        let s = s.borrow();
-        if s.0 == day {
-            (s.1, s.2)
-        } else {
-            (0.0, 0.0)
-        }
-    })
+/// Today's spend for a job with this `ctx`: the DO's totals plus what it could not know yet.
+fn spend_seen(ctx: &Ctx) -> SpendToday {
+    let now = now_ms();
+    LEDGER.with(|l| spend_today(ctx, &l.borrow(), now))
 }
 
-fn add_isolate_spend(now: i64, openai_seconds: f64, neurons: f64) {
-    let day = girls_core::caps::day_index(now);
-    ISOLATE_SPEND.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.0 != day {
-            *s = (day, 0.0, 0.0);
-        }
-        s.1 += openai_seconds;
-        s.2 += neurons;
-    });
+/// Records spend of the attachment run `key`; returns the entry id.
+fn charge(key: &str, openai_seconds: f64, neurons: f64) -> u64 {
+    LEDGER.with(|l| l.borrow_mut().add(key, now_ms(), openai_seconds, neurons))
+}
+
+fn settle_charge(id: u64, openai_seconds: f64, neurons: f64) {
+    LEDGER.with(|l| l.borrow_mut().set(id, openai_seconds, neurons));
+}
+
+/// A `/complete` carrying the spend of `key` succeeded.
+fn spend_confirmed(key: &str) {
+    LEDGER.with(|l| l.borrow_mut().confirm(key, now_ms()));
+}
+
+/// The spend of `key` left in a queue message that becomes visible after `delay_s`.
+fn spend_handed_off(key: &str, delay_s: u32) {
+    let at = now_ms().saturating_add(i64::from(delay_s) * 1_000);
+    LEDGER.with(|l| l.borrow_mut().hand_off(key, at));
 }
 
 fn gate_allows(key: &str) -> bool {
@@ -194,19 +196,25 @@ fn retry_later(msg: &RawMessage, delay_s: u32) {
     );
 }
 
-/// A classified retry: the same job with `try + 1`, as a **new** message.
+/// A classified retry: the same job with `try + 1`, as a **new** message that carries this try's
+/// spend, so the attachment's `/complete` reports every try.
+#[allow(clippy::too_many_arguments)]
 async fn send_retry(
     run: &Run<'_>,
     msg: &RawMessage,
     ctx: &Ctx,
     job: &Job,
+    spent: &Usage,
     next_try: u32,
     delay_s: u32,
 ) {
-    let mut next = job.next_try();
+    let mut next = job.next_try(spent);
     next.try_n = next_try;
     match queue_send(run.env, wrap_work(ctx, &next.to_json()), delay_s).await {
-        Ok(()) => msg.ack(),
+        Ok(()) => {
+            spend_handed_off(&job.spend_key(), delay_s);
+            msg.ack();
+        }
         Err(e) => {
             log::error(format!(
                 "\u{1F4A5} Could not enqueue the retry for message {}: {e}",
@@ -293,9 +301,14 @@ async fn notify_original(run: &Run<'_>, job: &Job, content: String) {
         .await;
 }
 
+fn complete_key(req: &CompleteRequest) -> String {
+    spend_key(&req.message_id, req.index, &req.lease)
+}
+
 /// `/complete` (3 tries), else a deferred `complete` message, else the consumer retries.
 async fn send_complete(env: &Env, msg: &RawMessage, req: CompleteRequest) {
     let body = serde_json::to_string(&req).unwrap_or_default();
+    let key = complete_key(&req);
     for _ in 0..3 {
         if let Ok((200, _)) = gateway_do::call(
             env,
@@ -306,6 +319,7 @@ async fn send_complete(env: &Env, msg: &RawMessage, req: CompleteRequest) {
         )
         .await
         {
+            spend_confirmed(&key);
             msg.ack();
             return;
         }
@@ -322,7 +336,10 @@ async fn send_complete(env: &Env, msg: &RawMessage, req: CompleteRequest) {
     )
     .await
     {
-        Ok(()) => msg.ack(),
+        Ok(()) => {
+            spend_handed_off(&key, DEFERRED_COMPLETE_DELAY_S);
+            msg.ack();
+        }
         Err(e) => {
             log::error(format!(
                 "\u{1F4A5} Could not defer /complete for message {message_id}: {e}"
@@ -345,6 +362,7 @@ async fn deferred_complete(env: &Env, msg: &RawMessage, req: CompleteRequest) {
         )
         .await
         {
+            spend_confirmed(&complete_key(&req));
             msg.ack();
             return;
         }
@@ -367,6 +385,8 @@ async fn complete_attachment(
     if outcome & OUTCOME_FAILED != 0 {
         usage.failures = usage.failures.saturating_add(1);
     }
+    // The spend of earlier classified tries travels with the job.
+    usage.add(&job.usage);
     let first_reply = job.first_reply.clone().or(reply);
     let is_final = stop_here || !job.has_next();
     let continuation = if is_final {
@@ -750,9 +770,13 @@ async fn settle(
                 content,
                 usage,
             };
+            let key = job.spend_key();
             let body = Envelope::Post { job, post }.to_json();
             match queue_send(run.env, body, delay_s).await {
-                Ok(()) => msg.ack(),
+                Ok(()) => {
+                    spend_handed_off(&key, delay_s);
+                    msg.ack();
+                }
                 Err(e) => {
                     log::error(format!(
                         "\u{1F4A5} Could not enqueue a post continuation: {e}"
@@ -863,16 +887,17 @@ fn cancel_first(first: &FirstStep) {
     }
 }
 
-fn openai_available(run: &Run<'_>, ctx: &Ctx, att: &AttachmentJob, shadow: bool) -> bool {
+/// W9: OpenAI is unavailable in shadow mode and when today's known spend plus `cost_seconds` would
+/// pass `OPENAI_DAILY_AUDIO_MINUTES_CAP` (spend the DO already counted is not added twice).
+fn openai_available(run: &Run<'_>, ctx: &Ctx, cost_seconds: f64, shadow: bool) -> bool {
     if shadow {
         return false;
     }
-    let (isolate_seconds, _) = isolate_spend(now_ms());
     openai_audio_available(
         run.cfg.caps.openai_daily_audio_minutes,
-        ctx.openai_audio_seconds_today,
-        isolate_seconds,
-        att.est_seconds(),
+        spend_seen(ctx).openai_seconds,
+        0.0,
+        cost_seconds,
     )
 }
 
@@ -949,7 +974,7 @@ async fn transcribe(
             now,
         )
     });
-    let openai_ok = openai_available(run, ctx, att, shadow);
+    let openai_ok = openai_available(run, ctx, att.cost_seconds(), shadow);
     // W6: the typing check starts first and is joined with the first network step, before any AI.
     let typing_wanted = job.origin == Origin::Auto && !shadow;
     let typing = async {
@@ -992,7 +1017,9 @@ async fn transcribe(
     let remaining_ms = u64::try_from(deadline.saturating_sub(now_ms())).unwrap_or(0);
     let work = time::with_timeout(
         remaining_ms,
-        transcribe_rest(run, job, att, route, openai_ok, first, deadline, &mut usage),
+        transcribe_rest(
+            run, ctx, job, att, route, openai_ok, first, deadline, &mut usage,
+        ),
     );
     let result = if typing_wanted {
         let refresher = typing_refresher(run, &job.channel_id);
@@ -1014,6 +1041,7 @@ async fn transcribe(
 #[allow(clippy::too_many_arguments)]
 async fn transcribe_rest(
     run: &Run<'_>,
+    ctx: &Ctx,
     job: &Job,
     att: &AttachmentJob,
     route: TranscriptionRoute,
@@ -1042,11 +1070,14 @@ async fn transcribe_rest(
         FirstStep::Nothing => None,
     };
     let est_seconds = att.est_seconds();
+    let spend_key = job.spend_key();
     let mime = mime_for(&att.filename, att.content_type.as_deref());
     let locale = cfg.default_voice_locale.as_deref();
     let mut miss = WaiMiss::Other;
     let mut buffer: Option<js_sys::ArrayBuffer> = None;
     let mut open_for_openai: Option<Resp> = None;
+    // The audio duration Whisper measured, when it ran: a better OpenAI cost than any estimate.
+    let mut measured_seconds: Option<f64> = None;
 
     // W8: Workers AI first.
     if route == TranscriptionRoute::WorkersAi {
@@ -1082,15 +1113,15 @@ async fn transcribe_rest(
         let ms = now_ms() - started;
         match result {
             Ok(out) => {
-                let duration = out
+                measured_seconds = out
                     .transcription_info
                     .as_ref()
                     .and_then(|i| i.duration)
-                    .filter(|d| d.is_finite() && *d > 0.0)
-                    .unwrap_or(est_seconds);
+                    .filter(|d| d.is_finite() && *d > 0.0);
+                let duration = measured_seconds.unwrap_or(est_seconds);
                 let neurons = whisper_neurons(duration);
                 usage.wai_neurons_est += neurons;
-                add_isolate_spend(now_ms(), 0.0, neurons);
+                charge(&spend_key, 0.0, neurons);
                 match interpret_wai(&out) {
                     WaiResult::Text(text) => {
                         log::info(transcribed_log(filename, "workers-ai", ms, duration));
@@ -1127,8 +1158,10 @@ async fn transcribe_rest(
         }
     }
 
-    // W9: OpenAI, unless unavailable (shadow mode or the daily audio-minutes cap).
-    if !openai_ok {
+    // W9: OpenAI, unless unavailable (shadow mode or the daily audio-minutes cap). The cap is checked
+    // again right before the upload, with the spend other runs of this isolate added meanwhile.
+    let cost = measured_seconds.unwrap_or_else(|| att.cost_seconds());
+    if !openai_ok || !openai_available(run, ctx, cost, job.is_shadow()) {
         if let Some(r) = open_for_openai {
             r.cancel();
         }
@@ -1153,8 +1186,12 @@ async fn transcribe_rest(
         mode: cfg.openai_upload_mode,
         timeout_ms: openai_transcription_timeout_ms(att.est_minutes()),
     };
+    // Reserved before the upload, so concurrent runs of this isolate see it, and kept in this
+    // attachment's usage if the work phase ends while OpenAI may still bill the request.
+    let reservation = charge(&spend_key, cost, 0.0);
+    usage.openai_audio_seconds += cost;
     let started = now_ms();
-    let result = client
+    let outcome = client
         .transcribe(
             &input,
             open_for_openai.map(Source::Open),
@@ -1163,23 +1200,30 @@ async fn transcribe_rest(
         )
         .await;
     let ms = now_ms() - started;
-    match result {
-        Ok(TranscriptionText::Text(text)) => {
-            usage.openai_audio_seconds += est_seconds;
-            add_isolate_spend(now_ms(), est_seconds, 0.0);
-            log::info(transcribed_log(filename, "openai", ms, est_seconds));
-            Ok(Transcribed {
-                text,
-                provider: "openai",
-                ms,
-                audio_secs: est_seconds,
-            })
-        }
-        Ok(TranscriptionText::Empty) => {
-            usage.openai_audio_seconds += est_seconds;
-            add_isolate_spend(now_ms(), est_seconds, 0.0);
-            Err(Failure::Work(WorkFailure::OpenAiEmpty))
-        }
+    // Billed: the duration OpenAI reports (else the estimate) for an answer, plus the estimate for
+    // each attempt that ended without an HTTP status (OpenAI may have processed it).
+    let answered = outcome
+        .result
+        .as_ref()
+        .ok()
+        .map(|r| r.billed_seconds.unwrap_or(cost));
+    let charged = answered.unwrap_or(0.0) + cost * f64::from(outcome.unsettled_attempts);
+    usage.openai_audio_seconds += charged - cost;
+    settle_charge(reservation, charged, 0.0);
+    let audio_secs = answered.unwrap_or(cost);
+    match outcome.result {
+        Ok(reply) => match reply.text {
+            TranscriptionText::Text(text) => {
+                log::info(transcribed_log(filename, "openai", ms, audio_secs));
+                Ok(Transcribed {
+                    text,
+                    provider: "openai",
+                    ms,
+                    audio_secs,
+                })
+            }
+            TranscriptionText::Empty => Err(Failure::Work(WorkFailure::OpenAiEmpty)),
+        },
         Err(f) => Err(Failure::Work(f)),
     }
 }
@@ -1192,12 +1236,12 @@ async fn summarize(run: &Run<'_>, ctx: &Ctx, job: &Job, transcript: &str) -> (Su
         return (SummaryState::NotRequested, usage);
     }
     let now = now_ms();
-    let (_, isolate_neurons) = isolate_spend(now);
+    let neurons_today = spend_seen(ctx).neurons;
     let plan = WAI_STATE.with(|s| {
         summary_plan(
             cfg.wai_enabled,
             &s.borrow(),
-            ctx.neurons_today_est + isolate_neurons,
+            neurons_today,
             cfg.wai_summary_neuron_cutoff,
             job.is_shadow(),
             now,
@@ -1216,7 +1260,7 @@ async fn summarize(run: &Run<'_>, ctx: &Ctx, job: &Job, transcript: &str) -> (Su
             Ok(resp) => {
                 let spend = gemma_spend(Some(&resp), transcript.chars().count());
                 usage.wai_neurons_est += spend;
-                add_isolate_spend(now_ms(), 0.0, spend);
+                charge(&job.spend_key(), 0.0, spend);
                 if let Some(summary) = gemma_text(&resp).as_deref().and_then(sanitize_summary) {
                     return (SummaryState::Ok(summary), usage);
                 }
@@ -1321,7 +1365,7 @@ async fn work_voice(env: &Env, cfg: &Config, msg: &RawMessage, ctx: Ctx, job: Jo
             match girls_core::outcome::retry_plan(class, job.try_n) {
                 RetryPlan::Retry { next_try, delay_s } => {
                     log::warn(retry_log(&job.message_id, next_try, delay_s, &reason));
-                    send_retry(&run, msg, &ctx, &job, next_try, delay_s).await;
+                    send_retry(&run, msg, &ctx, &job, &usage, next_try, delay_s).await;
                 }
                 RetryPlan::Final => {
                     if class == FailureClass::Transient && job.try_n >= MAX_TRIES {
@@ -1364,7 +1408,7 @@ async fn work_voice(env: &Env, cfg: &Config, msg: &RawMessage, ctx: Ctx, job: Jo
                     delay_s,
                     "work phase deadline",
                 ));
-                send_retry(&run, msg, &ctx, &job, next_try, delay_s).await;
+                send_retry(&run, msg, &ctx, &job, &usage, next_try, delay_s).await;
             }
             RetryPlan::Final => {
                 log::error(gave_up_log(&job.message_id, job.try_n));
@@ -1489,7 +1533,7 @@ async fn work_health(env: &Env, cfg: &Config, msg: &RawMessage, ctx: Ctx, job: J
                         delay_s,
                         "health reply deferred",
                     ));
-                    send_retry(&run, msg, &ctx, &job, next_try, delay_s).await;
+                    send_retry(&run, msg, &ctx, &job, &Usage::default(), next_try, delay_s).await;
                 }
                 RetryPlan::Final => {
                     log::error(gave_up_log(&job.message_id, job.try_n));

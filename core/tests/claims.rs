@@ -64,6 +64,7 @@ fn job(n_attachments: usize) -> Job {
         original_used: false,
         interaction: None,
         created_at: NOW,
+        usage: Usage::default(),
     }
 }
 

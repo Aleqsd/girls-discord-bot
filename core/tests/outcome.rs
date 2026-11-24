@@ -335,6 +335,7 @@ fn job_with(n: usize) -> Job {
         original_used: false,
         interaction: None,
         created_at: 1_764_000_000_000,
+        usage: Usage::default(),
     }
 }
 

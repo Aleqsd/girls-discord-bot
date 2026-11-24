@@ -11,7 +11,7 @@ use crate::detect::is_voice;
 use crate::gateway::model::{
     cow_or_empty, lenient_obj, lenient_vec, opt_cow, opt_obj, opt_u8, Attachment, Author,
 };
-use crate::jobs::{InteractionRef, Job, JobKind, Mode, Origin, MAX_JOB_ATTACHMENTS};
+use crate::jobs::{InteractionRef, Job, JobKind, Mode, Origin, Usage, MAX_JOB_ATTACHMENTS};
 use crate::strings::{
     n2_already_done, s5_transcription_error, s9_too_large, HEALTHCHECK_NAME, N1_NO_AUDIO,
     N3_IN_PROGRESS, N5_UNKNOWN_COMMAND, N7_GATEWAY_PAUSED, N8_DAILY_CAP, S2_HEALTHCHECK_OK,
@@ -338,6 +338,7 @@ pub fn transcrire_plan(
             public,
         }),
         created_at: now_ms,
+        usage: Usage::default(),
     };
     TranscrirePlan::Claim { job: Box::new(job) }
 }

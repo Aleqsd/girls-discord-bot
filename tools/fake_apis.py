@@ -22,6 +22,8 @@ Commands:
     inject 429 [retry_after|nojson]   inject 403 [code]   inject 404 [code]   inject 500   inject 401
     inject pass (lets the next Discord call through; queue it before an injection for a later call)
     inject openai <status>     transcript short|long|empty|<text>      reset
+    usage off|auto|<seconds>   transcription answers carry {"usage":{"type":"duration","seconds":…}}
+                               (auto: uploaded bytes / 4000, i.e. 32 kbps); off by default
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ LONG_TRANSCRIPT = (
     "pour que je puisse réorganiser le planning. Merci beaucoup et à demain, j'espère que tout le monde "
     "va bien et que le week-end s'est bien passé pour vous tous."
 )
-CONFIG = {"transcript": SHORT_TRANSCRIPT, "summary": "La réunion de demain est déplacée à 15 h."}
+CONFIG = {"transcript": SHORT_TRANSCRIPT, "summary": "La réunion de demain est déplacée à 15 h.", "usage": None}
 
 
 def log(*parts: object) -> None:
@@ -392,9 +394,21 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"OPENAI transcription -> injected {injected}")
                 return self.send(injected, {"error": {"message": "injected", "type": "fake"}})
             entry["status"] = 200
+            answer: dict = {"text": CONFIG["transcript"]}
+            usage = CONFIG["usage"]
+            if usage is not None:
+                if usage == "auto":
+                    fields = entry["multipart"].get("fields", {})
+                    file_part = fields.get("file") if isinstance(fields, dict) else None
+                    size = file_part.get("bytes", 0) if isinstance(file_part, dict) else 0
+                    seconds = round(size / 4000, 3)
+                else:
+                    seconds = float(usage)
+                answer["usage"] = {"type": "duration", "seconds": seconds}
+                entry["billed_seconds"] = seconds
             self.record(entry)
             log("OPENAI transcription " + json.dumps({k: v for k, v in entry.items() if k != "t"}, ensure_ascii=False))
-            return self.send(200, {"text": CONFIG["transcript"]})
+            return self.send(200, answer)
         if path == "/responses" and method == "POST":
             try:
                 body = json.loads(body_bytes)
@@ -475,12 +489,22 @@ def run_command(line: str) -> dict:
             args[0], " ".join(args)
         )
         return {"ok": True, "chars": len(CONFIG["transcript"])}
+    if cmd == "usage" and args:
+        value = args[0].lower()
+        if value == "off":
+            CONFIG["usage"] = None
+        elif value == "auto":
+            CONFIG["usage"] = "auto"
+        else:
+            CONFIG["usage"] = str(float(value))
+        return {"ok": True, "usage": CONFIG["usage"]}
     if cmd == "reset":
         with LOCK:
             REQUESTS.clear()
             INJECT_DISCORD.clear()
             INJECT_OPENAI.clear()
         CONFIG["transcript"] = SHORT_TRANSCRIPT
+        CONFIG["usage"] = None
         return {"ok": True}
     return {"ok": False, "error": f"unknown command {line!r}"}
 

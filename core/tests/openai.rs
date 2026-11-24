@@ -215,3 +215,32 @@ fn upload_plans() {
         UploadPlan::Buffered
     );
 }
+
+#[test]
+fn transcription_billed_duration() {
+    let reply = |json: &str| parse_transcription_reply(json).unwrap();
+    let r = reply(r#"{"text":" Salut. ","usage":{"type":"duration","seconds":42.5}}"#);
+    assert_eq!(r.text, TranscriptionText::Text("Salut.".to_owned()));
+    assert_eq!(r.billed_seconds, Some(42.5));
+    assert_eq!(
+        reply(r#"{"text":"a","usage":{"seconds":3}}"#).billed_seconds,
+        Some(3.0)
+    );
+    // Token-based usage carries no duration.
+    let tokens = r#"{"text":"a","usage":{"type":"tokens","input_tokens":120,"output_tokens":9,"total_tokens":129,"input_token_details":{"audio_tokens":100,"text_tokens":20}}}"#;
+    assert_eq!(reply(tokens).billed_seconds, None);
+    // Unknown or broken usage never fails the transcript.
+    for json in [
+        r#"{"text":"a"}"#,
+        r#"{"text":"a","usage":null}"#,
+        r#"{"text":"a","usage":"60s"}"#,
+        r#"{"text":"a","usage":{"type":"duration","seconds":"60"}}"#,
+        r#"{"text":"a","usage":{"type":"duration","seconds":-1}}"#,
+        r#"{"text":"a","usage":[1,2]}"#,
+    ] {
+        let r = reply(json);
+        assert_eq!(r.text, TranscriptionText::Text("a".to_owned()), "{json}");
+        assert_eq!(r.billed_seconds, None, "{json}");
+    }
+    assert!(parse_transcription_reply("<html>").is_err());
+}

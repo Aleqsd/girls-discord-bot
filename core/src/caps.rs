@@ -302,3 +302,166 @@ pub fn openai_audio_available(
     }
     seconds_today + isolate_seconds + est_seconds <= f64::from(cap_minutes) * 60.0
 }
+
+// ---------------------------------------------------------------------------------------------
+// Isolate spend ledger (F2 W9 "isolate-local additions", W11 neuron cutoff)
+// ---------------------------------------------------------------------------------------------
+
+/// Ledger entries kept one by one before the old ones are merged.
+pub const LEDGER_COMPACT_AT: usize = 256;
+/// Entries added longer ago than this may be merged (no attachment run lasts that long).
+pub const LEDGER_MERGE_AGE_MS: i64 = 3_600_000;
+
+#[derive(Clone, Debug, PartialEq)]
+struct SpendEntry {
+    id: u64,
+    /// [`crate::jobs::spend_key`] of the attachment run; empty for merged entries.
+    key: String,
+    added_at: i64,
+    openai_seconds: f64,
+    neurons: f64,
+    /// When the DO counted this spend (a `/complete` that carried it succeeded), or the time a queue
+    /// message carrying it becomes visible; `None` while the DO cannot know it.
+    reported_at: Option<i64>,
+}
+
+/// The spend one consumer isolate caused today, so a cap check can add exactly what the DO's `ctx`
+/// does not contain yet. Spend the DO already counted when it took a `ctx` is not added again.
+#[derive(Clone, Debug, Default)]
+pub struct SpendLedger {
+    day: i64,
+    next_id: u64,
+    entries: Vec<SpendEntry>,
+}
+
+/// Today's spend as one job sees it: its `ctx` plus the isolate's entries the `ctx` cannot contain.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpendToday {
+    pub openai_seconds: f64,
+    pub neurons: f64,
+}
+
+impl SpendLedger {
+    fn roll(&mut self, now_ms: i64) {
+        let day = day_index(now_ms);
+        if day != self.day {
+            self.day = day;
+            self.entries.clear();
+        }
+    }
+
+    /// Records spend of the run `key` (not yet known to the DO); returns its id for [`Self::set`].
+    pub fn add(&mut self, key: &str, now_ms: i64, openai_seconds: f64, neurons: f64) -> u64 {
+        self.roll(now_ms);
+        if self.entries.len() >= LEDGER_COMPACT_AT {
+            self.compact(now_ms);
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        self.entries.push(SpendEntry {
+            id: self.next_id,
+            key: key.to_owned(),
+            added_at: now_ms,
+            openai_seconds,
+            neurons,
+            reported_at: None,
+        });
+        self.next_id
+    }
+
+    /// Settles a reservation: entry `id` now holds these amounts.
+    pub fn set(&mut self, id: u64, openai_seconds: f64, neurons: f64) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            e.openai_seconds = openai_seconds;
+            e.neurons = neurons;
+        }
+    }
+
+    /// A `/complete` carrying the spend of `key` succeeded at `at`: the DO counts it from then on.
+    pub fn confirm(&mut self, key: &str, at: i64) {
+        for e in self.entries.iter_mut().filter(|e| e.key == key) {
+            e.reported_at = Some(at);
+        }
+    }
+
+    /// The spend of `key` left in a queue message (deferred `complete`, post continuation, classified
+    /// retry) that becomes visible at `at`: the DO cannot count it earlier. Entries already reported
+    /// keep their time; a later [`Self::confirm`] of the same run overrides this estimate.
+    pub fn hand_off(&mut self, key: &str, at: i64) {
+        for e in self
+            .entries
+            .iter_mut()
+            .filter(|e| e.key == key && e.reported_at.is_none())
+        {
+            e.reported_at = Some(at);
+        }
+    }
+
+    /// `(openai_seconds, neurons)` of today's entries that a `ctx` taken at `flushed_at` cannot
+    /// include: not reported yet, or reported after it.
+    pub fn unknown_to(&self, flushed_at: i64, now_ms: i64) -> (f64, f64) {
+        if self.day != day_index(now_ms) {
+            return (0.0, 0.0);
+        }
+        self.entries
+            .iter()
+            .filter(|e| e.reported_at.is_none_or(|r| r > flushed_at))
+            .fold((0.0, 0.0), |(s, n), e| {
+                (s + e.openai_seconds, n + e.neurons)
+            })
+    }
+
+    /// Number of entries (merged ones count once).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Merges entries older than an hour into one reported entry (at the latest report time, so it is
+    /// never under-counted) and one unreported entry.
+    fn compact(&mut self, now_ms: i64) {
+        let cutoff = now_ms.saturating_sub(LEDGER_MERGE_AGE_MS);
+        let (old, mut kept): (Vec<SpendEntry>, Vec<SpendEntry>) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|e| e.added_at < cutoff);
+        let mut reported: Option<SpendEntry> = None;
+        let mut unreported: Option<SpendEntry> = None;
+        for e in old {
+            let slot = if e.reported_at.is_some() {
+                &mut reported
+            } else {
+                &mut unreported
+            };
+            match slot {
+                Some(m) => {
+                    m.openai_seconds += e.openai_seconds;
+                    m.neurons += e.neurons;
+                    m.added_at = m.added_at.min(e.added_at);
+                    m.reported_at = m.reported_at.max(e.reported_at);
+                }
+                None => {
+                    *slot = Some(SpendEntry {
+                        key: String::new(),
+                        ..e
+                    })
+                }
+            }
+        }
+        let mut merged: Vec<SpendEntry> = reported.into_iter().chain(unreported).collect();
+        merged.append(&mut kept);
+        self.entries = merged;
+    }
+}
+
+/// Today's spend for a job whose `ctx` is `ctx`: the DO's totals (same UTC day only) plus the
+/// isolate's spend the DO had not counted when it took that `ctx`.
+pub fn spend_today(ctx: &crate::jobs::Ctx, ledger: &SpendLedger, now_ms: i64) -> SpendToday {
+    let (ctx_seconds, ctx_neurons) = ctx.today(now_ms);
+    let (isolate_seconds, isolate_neurons) = ledger.unknown_to(ctx.flushed_at, now_ms);
+    SpendToday {
+        openai_seconds: ctx_seconds + isolate_seconds,
+        neurons: ctx_neurons + isolate_neurons,
+    }
+}

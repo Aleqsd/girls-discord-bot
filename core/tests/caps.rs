@@ -2,10 +2,11 @@
 
 use girls_core::caps::{
     check_auto, check_health, civil_from_days, iso_utc, menu_cap_reached, openai_audio_available,
-    utc_day, AuthorCounts, AutoDecision, CapConfig, CapKind, ExpiringSet, HourlyGate, UsageToday,
-    FORBIDDEN_CHANNEL_MS, HEALTH_COOLDOWN_MS,
+    spend_today, utc_day, AuthorCounts, AutoDecision, CapConfig, CapKind, ExpiringSet, HourlyGate,
+    SpendLedger, SpendToday, UsageToday, FORBIDDEN_CHANNEL_MS, HEALTH_COOLDOWN_MS,
+    LEDGER_COMPACT_AT,
 };
-use girls_core::jobs::Usage;
+use girls_core::jobs::{Ctx, Usage};
 
 /// 2026-11-24T23:59:59.999Z
 const LATE: i64 = 1_795_564_799_999;
@@ -182,4 +183,140 @@ fn utc_calendar() {
         assert!(s > prev);
         prev = s;
     }
+}
+
+/// 2026-11-24T12:00:00Z
+const NOON: i64 = 1_795_521_600_000;
+
+fn ctx(openai_seconds: f64, neurons: f64, flushed_at: i64) -> Ctx {
+    Ctx {
+        neurons_today_est: neurons,
+        openai_audio_seconds_today: openai_seconds,
+        flushed_at,
+    }
+}
+
+#[test]
+fn spend_the_do_already_counted_is_not_added_twice() {
+    // The isolate transcribed X = 1,000 s and its /complete reached the DO before the next flush:
+    // the next job's ctx already holds X, so X counts once.
+    let mut ledger = SpendLedger::default();
+    ledger.add("m1/0/auto", NOON, 1_000.0, 50.0);
+    ledger.confirm("m1/0/auto", NOON + 2_000);
+    let seen = spend_today(&ctx(1_000.0, 50.0, NOON + 5_000), &ledger, NOON + 6_000);
+    assert_eq!(
+        seen,
+        SpendToday {
+            openai_seconds: 1_000.0,
+            neurons: 50.0
+        }
+    );
+    // A ctx taken before that /complete does not hold X: the ledger adds it.
+    let seen = spend_today(&ctx(0.0, 0.0, NOON + 1_000), &ledger, NOON + 6_000);
+    assert_eq!(seen.openai_seconds, 1_000.0);
+    // A spend still in flight (reservation, unreported) always counts.
+    let id = ledger.add("m2/0/auto", NOON + 7_000, 300.0, 0.0);
+    let seen = spend_today(&ctx(1_000.0, 50.0, NOON + 5_000), &ledger, NOON + 8_000);
+    assert_eq!(seen.openai_seconds, 1_300.0);
+    // Settling the reservation at the billed value.
+    ledger.set(id, 280.0, 0.0);
+    let seen = spend_today(&ctx(1_000.0, 50.0, NOON + 5_000), &ledger, NOON + 8_000);
+    assert_eq!(seen.openai_seconds, 1_280.0);
+}
+
+#[test]
+fn three_long_voice_notes_fit_the_default_cap() {
+    // Parity check of the review: 3 × 1,000 s via OpenAI one after another, cap 60 min.
+    let mut ledger = SpendLedger::default();
+    let mut do_total = 0.0;
+    for (i, t) in [NOON, NOON + 60_000, NOON + 120_000]
+        .into_iter()
+        .enumerate()
+    {
+        let job_ctx = ctx(do_total, 0.0, t - 1_000);
+        let seen = spend_today(&job_ctx, &ledger, t);
+        assert!(
+            openai_audio_available(60, seen.openai_seconds, 0.0, 1_000.0),
+            "note {i}: {seen:?}"
+        );
+        let key = format!("m{i}/0/auto");
+        ledger.add(&key, t + 10_000, 1_000.0, 0.0);
+        ledger.confirm(&key, t + 20_000);
+        do_total += 1_000.0;
+    }
+    // A fourth one would pass 3,600 s.
+    let seen = spend_today(&ctx(do_total, 0.0, NOON + 179_000), &ledger, NOON + 180_000);
+    assert_eq!(seen.openai_seconds, 3_000.0);
+    assert!(!openai_audio_available(
+        60,
+        seen.openai_seconds,
+        0.0,
+        1_000.0
+    ));
+}
+
+#[test]
+fn hand_offs_count_until_the_queue_message_is_visible() {
+    let mut ledger = SpendLedger::default();
+    ledger.add("m/0/auto", NOON, 120.0, 0.0);
+    // Deferred /complete visible 30 s later: a ctx taken before then cannot contain it.
+    ledger.hand_off("m/0/auto", NOON + 30_000);
+    assert_eq!(
+        ledger.unknown_to(NOON + 10_000, NOON + 40_000),
+        (120.0, 0.0)
+    );
+    assert_eq!(ledger.unknown_to(NOON + 31_000, NOON + 40_000), (0.0, 0.0));
+    // The run confirmed later in this isolate: the exact time wins.
+    ledger.confirm("m/0/auto", NOON + 50_000);
+    assert_eq!(
+        ledger.unknown_to(NOON + 31_000, NOON + 60_000),
+        (120.0, 0.0)
+    );
+    assert_eq!(ledger.unknown_to(NOON + 50_000, NOON + 60_000), (0.0, 0.0));
+    // A hand-off never moves an entry that was already reported.
+    ledger.hand_off("m/0/auto", NOON + 90_000);
+    assert_eq!(ledger.unknown_to(NOON + 50_000, NOON + 95_000), (0.0, 0.0));
+    // A ctx without DO snapshot (direct Transcrire enqueue) counts everything of today.
+    assert_eq!(
+        spend_today(&Ctx::default(), &ledger, NOON + 95_000).openai_seconds,
+        120.0
+    );
+}
+
+#[test]
+fn ledger_and_ctx_reset_at_midnight() {
+    let mut ledger = SpendLedger::default();
+    ledger.add("m/0/auto", NOON, 500.0, 40.0);
+    let tomorrow = NOON + DAY;
+    assert_eq!(ledger.unknown_to(0, tomorrow), (0.0, 0.0));
+    // Yesterday's ctx totals do not count either.
+    let seen = spend_today(&ctx(3_000.0, 900.0, NOON), &ledger, tomorrow);
+    assert_eq!(seen, SpendToday::default());
+    ledger.add("n/0/auto", tomorrow, 10.0, 1.0);
+    assert_eq!(ledger.len(), 1);
+}
+
+#[test]
+fn ledger_compaction_keeps_the_totals() {
+    let mut ledger = SpendLedger::default();
+    let start = NOON - 3 * 3_600_000;
+    let n = 3 * LEDGER_COMPACT_AT;
+    let mut reported_until = 0;
+    for i in 0..n {
+        let t = start + (i as i64) * 30_000;
+        let key = format!("m{i}/0/auto");
+        ledger.add(&key, t, 10.0, 1.0);
+        if i % 3 != 0 {
+            ledger.confirm(&key, t + 5_000);
+            reported_until = t + 5_000;
+        }
+    }
+    assert!(ledger.len() < n, "{}", ledger.len());
+    let now = start + (n as i64) * 30_000;
+    // Nothing reported yet for a ctx taken at the start of the day: every entry counts.
+    let (s, nn) = ledger.unknown_to(0, now);
+    assert!((s - 10.0 * n as f64).abs() < 1e-6 && (nn - n as f64).abs() < 1e-6);
+    // After the last report only the unreported third counts.
+    let (s, _) = ledger.unknown_to(reported_until, now);
+    assert!((s - 10.0 * (n / 3) as f64).abs() < 1e-6, "{s}");
 }

@@ -146,10 +146,8 @@ async fn claim(env: &Env, job: Job) -> Result<Response> {
     }
     let mut job = job;
     job.unclaimed = true;
-    let ctx = Ctx {
-        flushed_at: now_ms(),
-        ..Ctx::default()
-    };
+    // No DO snapshot: the consumer counts all of its isolate's spend of the day against the caps.
+    let ctx = Ctx::default();
     let message = MessageBuilder::new(wrap_work(&ctx, &job.to_json()))
         .content_type(QueueContentType::Text)
         .build();

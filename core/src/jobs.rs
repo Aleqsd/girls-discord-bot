@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::caps::day_index;
 use crate::claims::{message_link, CompleteRequest};
 use crate::detect::is_spoiler;
 use crate::payloads::ReplyTarget;
@@ -78,8 +79,16 @@ pub struct AttachmentJob {
     pub octet_only: bool,
 }
 
-/// Bytes per audio minute assumed when `duration_secs` is missing.
+/// Bytes per audio minute at Discord's voice-message format ("a 1 channel, 48000 Hz, 32kbps Opus
+/// stream in an OGG container").
 pub const BYTES_PER_MINUTE_ESTIMATE: f64 = 240_000.0;
+/// The same rate per second (32 kbps).
+pub const VOICE_BYTES_PER_SECOND: f64 = BYTES_PER_MINUTE_ESTIMATE / 60.0;
+/// Bitrate assumed for audio files that are not voice messages when estimating OpenAI cost
+/// (128 kbps: MP3/M4A exports; lower-bitrate files are under-counted at most by this ratio).
+pub const UPLOAD_BYTES_PER_SECOND: f64 = 16_000.0;
+/// Smallest OpenAI cost counted for an audio file that is not a voice message.
+pub const MIN_UPLOAD_COST_SECONDS: f64 = 60.0;
 
 impl AttachmentJob {
     /// Spoiler wrapping applies (`SPOILER_` prefix or the `IS_SPOILER` flag).
@@ -87,18 +96,41 @@ impl AttachmentJob {
         is_spoiler(&self.filename, self.flags)
     }
 
-    /// Estimated audio duration in seconds: `duration_secs`, else `size / 240,000` minutes.
-    pub fn est_seconds(&self) -> f64 {
-        match self.duration_secs {
-            Some(d) if d.is_finite() && d > 0.0 => d,
-            _ => self.size as f64 / BYTES_PER_MINUTE_ESTIMATE * 60.0,
-        }
+    /// The uploader-declared `duration_secs`, when it is a positive finite number. Bots, webhooks and
+    /// API clients set it freely, so it is only a hint and never lowers an estimate.
+    pub fn declared_seconds(&self) -> Option<f64> {
+        self.duration_secs.filter(|d| d.is_finite() && *d > 0.0)
     }
 
-    /// Estimated audio duration in minutes.
+    /// Longest plausible duration, for timeouts: the declared duration, never less than the byte size
+    /// at the voice bitrate (`size / 240,000` minutes, the design's estimate without a duration).
+    pub fn est_seconds(&self) -> f64 {
+        let by_size = self.size as f64 / VOICE_BYTES_PER_SECOND;
+        self.declared_seconds().map_or(by_size, |d| d.max(by_size))
+    }
+
+    /// [`Self::est_seconds`] in minutes.
     pub fn est_minutes(&self) -> f64 {
         self.est_seconds() / 60.0
     }
+
+    /// OpenAI cost estimate in audio seconds (design §5.8): the cap check, and the spend recorded when
+    /// OpenAI reports no billed duration. A voice message is counted at the voice bitrate (never less
+    /// than its size implies, so a forged `duration_secs` cannot hide a long file); any other file at
+    /// 128 kbps with a 60 s minimum, so ordinary MP3/M4A uploads are not counted several times their
+    /// length.
+    pub fn cost_seconds(&self) -> f64 {
+        if self.is_voice {
+            return self.est_seconds();
+        }
+        let by_size = (self.size as f64 / UPLOAD_BYTES_PER_SECOND).max(MIN_UPLOAD_COST_SECONDS);
+        self.declared_seconds().map_or(by_size, |d| d.max(by_size))
+    }
+}
+
+/// Key of one attachment run in an isolate's spend ledger: `{message_id}/{index}/{lease}`.
+pub fn spend_key(message_id: &str, index: u32, lease: &str) -> String {
+    format!("{message_id}/{index}/{lease}")
 }
 
 /// The first public reply of a job (for the N2 / N4 link).
@@ -159,6 +191,9 @@ pub struct Job {
     #[serde(default)]
     pub interaction: Option<InteractionRef>,
     pub created_at: i64,
+    /// Spend of the earlier classified tries of this attachment, reported with its `/complete`.
+    #[serde(default, skip_serializing_if = "Usage::is_zero")]
+    pub usage: Usage,
 }
 
 impl Job {
@@ -172,8 +207,8 @@ impl Job {
         (self.index as usize) + 1 < self.attachments.len()
     }
 
-    /// The job for the next attachment (`index + 1`, `try` 1), carrying `first_reply` and
-    /// `original_used`; `None` after the last attachment.
+    /// The job for the next attachment (`index + 1`, `try` 1, no carried spend), carrying
+    /// `first_reply` and `original_used`; `None` after the last attachment.
     pub fn continuation(&self, first_reply: Option<ReplyRef>, original_used: bool) -> Option<Job> {
         if !self.has_next() {
             return None;
@@ -183,14 +218,22 @@ impl Job {
         next.try_n = 1;
         next.first_reply = first_reply;
         next.original_used = original_used;
+        next.usage = Usage::default();
         Some(next)
     }
 
-    /// The same job for the next classified try.
-    pub fn next_try(&self) -> Job {
+    /// The same job for the next classified try; `spent` (this try's spend) joins the carried usage,
+    /// so the attachment's `/complete` reports every try.
+    pub fn next_try(&self, spent: &Usage) -> Job {
         let mut job = self.clone();
         job.try_n = job.try_n.saturating_add(1);
+        job.usage.add(spent);
         job
+    }
+
+    /// Ledger key of this attachment run (see [`spend_key`]).
+    pub fn spend_key(&self) -> String {
+        spend_key(&self.message_id, self.index, &self.lease)
     }
 
     /// Reply target: the job's message in its channel.
@@ -219,8 +262,22 @@ pub struct Ctx {
     pub neurons_today_est: f64,
     #[serde(default)]
     pub openai_audio_seconds_today: f64,
+    /// When the DO took these totals; `0` means no DO snapshot (a Transcrire job sent straight to
+    /// the queue).
     #[serde(default)]
     pub flushed_at: i64,
+}
+
+impl Ctx {
+    /// `(openai_audio_seconds, neurons)` the DO had counted for `now_ms`'s UTC day: zero when this
+    /// ctx carries no snapshot or was taken on another day.
+    pub fn today(&self, now_ms: i64) -> (f64, f64) {
+        if self.flushed_at > 0 && day_index(self.flushed_at) == day_index(now_ms) {
+            (self.openai_audio_seconds_today, self.neurons_today_est)
+        } else {
+            (0.0, 0.0)
+        }
+    }
 }
 
 /// How a transcript reaches the user.
@@ -261,6 +318,14 @@ impl Usage {
         self.openai_audio_seconds += other.openai_audio_seconds;
         self.openai_summaries = self.openai_summaries.saturating_add(other.openai_summaries);
         self.failures = self.failures.saturating_add(other.failures);
+    }
+
+    /// Nothing spent (the carried usage of a job is then left out of its JSON).
+    pub fn is_zero(&self) -> bool {
+        self.wai_neurons_est == 0.0
+            && self.openai_audio_seconds == 0.0
+            && self.openai_summaries == 0
+            && self.failures == 0
     }
 }
 

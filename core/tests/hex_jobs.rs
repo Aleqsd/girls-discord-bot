@@ -105,6 +105,7 @@ fn job(n: usize, filename_len: usize) -> Job {
             public: true,
         }),
         created_at: 1_764_000_000_000,
+        usage: Usage::default(),
     }
 }
 
@@ -264,7 +265,7 @@ fn continuation_keeps_reply_and_original_used() {
     assert_eq!(c1.first_reply, Some(reply.clone()));
     assert!(c1.original_used);
     assert_eq!(c1.interaction, j.interaction);
-    let mut retried = c1.next_try();
+    let mut retried = c1.next_try(&Usage::default());
     assert_eq!(retried.try_n, 2);
     retried.index = 2;
     assert!(retried.continuation(None, false).is_none());
@@ -280,12 +281,148 @@ fn continuation_keeps_reply_and_original_used() {
 #[test]
 fn attachment_estimates() {
     let mut a = attachment(0, 4);
+    // A 25 MB voice message that declares 1234.56 s: the size at 32 kbps (6,250 s) wins.
+    assert_eq!(a.est_seconds(), 6_250.0);
+    a.size = 40_000; // 10 s at 32 kbps: the declared duration is longer and is kept.
     assert_eq!(a.est_seconds(), 1234.56);
     a.duration_secs = None;
     a.size = 240_000;
     assert_eq!(a.est_seconds(), 60.0);
     assert_eq!(a.est_minutes(), 1.0);
     assert!(a.spoiler()); // flag 8
+    for bad in [0.0, -3.0, f64::NAN, f64::INFINITY] {
+        a.duration_secs = Some(bad);
+        assert_eq!(a.declared_seconds(), None, "{bad}");
+        assert_eq!(a.est_seconds(), 60.0, "{bad}");
+    }
+}
+
+fn upload(size: u64, duration_secs: Option<f64>, is_voice: bool) -> AttachmentJob {
+    AttachmentJob {
+        size,
+        duration_secs,
+        is_voice,
+        ..attachment(0, 4)
+    }
+}
+
+#[test]
+fn voice_message_cost_is_its_duration() {
+    // The fake gateway's voice note: 48,213 bytes declared as 11.9 s (32 kbps plus OGG overhead).
+    let note = upload(48_213, Some(11.9), true);
+    assert!((note.cost_seconds() - 12.053_25).abs() < 1e-9);
+    assert_eq!(note.cost_seconds(), note.est_seconds());
+    // A 45 s note whose bytes are below 32 kbps (VBR, silence): the declared duration counts.
+    let note = upload(170_000, Some(45.0), true);
+    assert_eq!(note.cost_seconds(), 45.0);
+}
+
+#[test]
+fn forged_duration_cannot_hide_a_long_voice_file() {
+    // 24 MB of low-bitrate OGG/Opus posted by a bot as a "voice message" of 1 s.
+    let forged = upload(24_000_000, Some(1.0), true);
+    assert!(
+        forged.cost_seconds() >= 100.0 * 60.0,
+        "{}",
+        forged.cost_seconds()
+    );
+    assert!(forged.est_minutes() >= 100.0);
+    // Its OpenAI timeout follows the size, not the forged second.
+    assert_eq!(
+        girls_core::whisper::openai_transcription_timeout_ms(forged.est_minutes()),
+        360_000
+    );
+    // With the 60 min/day default it is refused on an empty day; a 59/60 day refuses it too.
+    assert!(!girls_core::caps::openai_audio_available(
+        60,
+        0.0,
+        0.0,
+        forged.cost_seconds()
+    ));
+    assert!(!girls_core::caps::openai_audio_available(
+        60,
+        59.0 * 60.0,
+        0.0,
+        forged.cost_seconds()
+    ));
+    // A file that is not a voice message still counts its size at 128 kbps.
+    let plain = upload(24_000_000, Some(1.0), false);
+    assert_eq!(plain.cost_seconds(), 1_500.0);
+}
+
+#[test]
+fn plain_uploads_are_not_over_counted() {
+    // A 15 MB MP3 without duration_secs (Discord sets none for plain uploads): 15.6 min at 128 kbps,
+    // so it is transcribed on an empty day with the 60 min cap (it was refused at 32 kbps: 62.5 min).
+    let podcast = upload(15_000_000, None, false);
+    assert_eq!(podcast.cost_seconds(), 937.5);
+    assert!(girls_core::caps::openai_audio_available(
+        60,
+        0.0,
+        0.0,
+        podcast.cost_seconds()
+    ));
+    // The largest allowed upload (25 MiB) fits an empty day as well.
+    let biggest = upload(26_214_400, None, false);
+    assert!(girls_core::caps::openai_audio_available(
+        60,
+        0.0,
+        0.0,
+        biggest.cost_seconds()
+    ));
+    // Timeouts keep the generous 32 kbps estimate.
+    assert_eq!(podcast.est_seconds(), 3_750.0);
+    // Small files count at least one minute.
+    assert_eq!(upload(100_000, None, false).cost_seconds(), 60.0);
+    // A declared duration longer than the size estimate is kept.
+    assert_eq!(upload(1_600_000, Some(300.0), false).cost_seconds(), 300.0);
+}
+
+#[test]
+fn ctx_totals_apply_to_their_own_day_only() {
+    let day = 86_400_000i64;
+    let noon = 20_000 * day + day / 2;
+    let ctx = Ctx {
+        neurons_today_est: 120.0,
+        openai_audio_seconds_today: 900.0,
+        flushed_at: noon,
+    };
+    assert_eq!(ctx.today(noon + 1_000), (900.0, 120.0));
+    assert_eq!(ctx.today(20_001 * day), (0.0, 0.0)); // the next UTC day
+    let direct = Ctx::default(); // a Transcrire job enqueued without the DO
+    assert_eq!(direct.today(noon), (0.0, 0.0));
+}
+
+#[test]
+fn retries_carry_usage_and_continuations_reset_it() {
+    let j = job(2, 10);
+    assert!(j.usage.is_zero());
+    assert!(!j.to_json().contains("\"usage\""));
+    let spent = Usage {
+        wai_neurons_est: 9.5,
+        openai_audio_seconds: 30.0,
+        openai_summaries: 0,
+        failures: 0,
+    };
+    let t2 = j.next_try(&spent);
+    assert_eq!((t2.try_n, t2.usage.clone()), (2, spent.clone()));
+    let t3 = t2.next_try(&spent);
+    assert_eq!(t3.usage.openai_audio_seconds, 60.0);
+    assert_eq!(t3.usage.wai_neurons_est, 19.0);
+    // The carried usage survives the queue round trip.
+    let back = Envelope::parse(&wrap_work(&Ctx::default(), &t3.to_json())).unwrap();
+    assert_eq!(
+        back,
+        Envelope::Work {
+            ctx: Ctx::default(),
+            job: t3.clone()
+        }
+    );
+    // The next attachment starts from zero.
+    let next = t3.continuation(None, false).unwrap();
+    assert!(next.usage.is_zero());
+    assert_eq!(next.spend_key(), format!("{}/1/{}", j.message_id, j.lease));
+    assert_eq!(t3.spend_key(), spend_key(&j.message_id, 0, &j.lease));
 }
 
 #[test]

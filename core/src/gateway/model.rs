@@ -12,7 +12,7 @@ use serde::de::{
 use serde::Deserialize;
 
 use crate::detect::{is_health_command, is_voice, is_voice_message, octet_only, AttachmentMeta};
-use crate::jobs::{AttachmentJob, Job, JobKind, Mode, Origin, MAX_JOB_ATTACHMENTS};
+use crate::jobs::{AttachmentJob, Job, JobKind, Mode, Origin, Usage, MAX_JOB_ATTACHMENTS};
 
 // ---------------------------------------------------------------------------------------------
 // Lenient field deserializers (shared with `interaction`)
@@ -553,6 +553,7 @@ pub fn auto_voice_job(msg: &MessageCreate<'_>, indices: &[usize], mode: Mode, no
         original_used: false,
         interaction: None,
         created_at: now_ms,
+        usage: Usage::default(),
     }
 }
 
@@ -575,6 +576,7 @@ pub fn health_job(msg: &MessageCreate<'_>, mode: Mode, now_ms: i64) -> Job {
         original_used: false,
         interaction: None,
         created_at: now_ms,
+        usage: Usage::default(),
     }
 }
 
