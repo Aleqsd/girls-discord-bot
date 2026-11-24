@@ -149,12 +149,14 @@ fn call_method(target: &JsValue, name: &str, args: &[&JsValue]) -> Option<JsValu
     }
 }
 
-/// Base64 of a JS `ArrayBuffer` without copying it into wasm when the runtime can encode natively:
-/// `Uint8Array.prototype.toBase64`, else `Buffer.from(ab).toString("base64")`, else a copy into wasm
-/// and the `base64` crate. The path taken is logged once per isolate.
-pub fn base64_of(data: &js_sys::ArrayBuffer) -> String {
+/// Base64 of a JS `ArrayBuffer` as a **JS string**: neither the bytes nor the encoded text enter
+/// wasm memory when the runtime encodes natively (`Uint8Array.prototype.toBase64`, else
+/// `Buffer.from(ab).toString("base64")`); the result goes straight into the Whisper input. Only the
+/// last resort copies the bytes into wasm and encodes them with the `base64` crate. The path taken is
+/// logged once per isolate.
+pub fn base64_of(data: &js_sys::ArrayBuffer) -> JsValue {
     let bytes = js_sys::Uint8Array::new(data);
-    if let Some(s) = call_method(&bytes, "toBase64", &[]).and_then(|v| v.as_string()) {
+    if let Some(s) = call_method(&bytes, "toBase64", &[]).filter(JsValue::is_string) {
         note_path("Uint8Array.prototype.toBase64");
         return s;
     }
@@ -164,7 +166,7 @@ pub fn base64_of(data: &js_sys::ArrayBuffer) -> String {
             let buf = call_method(&buffer_ctor, "from", &[data.as_ref()]);
             if let Some(s) = buf
                 .and_then(|b| call_method(&b, "toString", &[&"base64".into()]))
-                .and_then(|v| v.as_string())
+                .filter(JsValue::is_string)
             {
                 note_path("Buffer.from(...).toString(\"base64\")");
                 return s;
@@ -173,5 +175,5 @@ pub fn base64_of(data: &js_sys::ArrayBuffer) -> String {
     }
     use base64::Engine as _;
     note_path("wasm copy + base64 crate");
-    base64::engine::general_purpose::STANDARD.encode(bytes.to_vec())
+    JsValue::from_str(&base64::engine::general_purpose::STANDARD.encode(bytes.to_vec()))
 }

@@ -13,8 +13,8 @@ use crate::time;
 
 /// What Whisper receives as `audio`.
 pub enum WhisperAudio {
-    /// Base64 of the file bytes.
-    Base64(String),
+    /// Base64 of the file bytes, as a JS string (it never enters wasm memory).
+    Base64(JsValue),
     /// The CDN body stream.
     Stream {
         body: web_sys::ReadableStream,
@@ -42,7 +42,7 @@ pub async fn whisper(
         .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
         .map_err(|e| e.to_string())?;
     let audio_value: JsValue = match audio {
-        WhisperAudio::Base64(s) => JsValue::from_str(&s),
+        WhisperAudio::Base64(s) => s,
         WhisperAudio::Stream { body, content_type } => {
             let obj = js_sys::Object::new();
             js_sys::Reflect::set(&obj, &"body".into(), &body).map_err(|e| js_error_message(&e))?;
