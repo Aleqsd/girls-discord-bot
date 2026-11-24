@@ -5,11 +5,14 @@ values), checks the shape of the Discord reply payloads and the multipart framin
 uploads, and can inject failures into the next Discord call. Standard library only.
 
 Usage:
-    python tools/fake_apis.py [--port 8723] [--transcript TEXT] [--summary TEXT]
+    python tools/fake_apis.py [--port 8723] [--transcript TEXT] [--summary TEXT] [--media-dir DIR]
 
 Routes:
-    GET  /cdn/<filename>?size=N        audio bytes (OggS / ID3 / RIFF headers by extension; .bin -> not audio),
-                                       honours Range
+    GET  /cdn/<filename>?size=N        synthetic audio bytes, honours Range: .mp3 = MPEG-1 layer III frames at
+                                       128 kbps, .wav = PCM 8 kHz 16-bit mono, .bin/.exe = not audio, anything
+                                       else = an OggS header without valid pages (no stated duration)
+    GET  /cdn/<filename>?file=NAME     the bytes of DIR/NAME (real encoder output from --media-dir), honours
+                                       Range; give the fake gateway its real size as size=N
     POST /api/v10/channels/<id>/messages, /channels/<id>/typing
     PATCH/POST /api/v10/webhooks/<app>/<token>[/messages/@original]
     GET/PATCH /api/v10/applications/@me, PUT /api/v10/applications/<id>/commands
@@ -24,12 +27,14 @@ Commands:
     inject openai <status>     transcript short|long|empty|<text>      reset
     usage off|auto|<seconds>   transcription answers carry {"usage":{"type":"duration","seconds":…}}
                                (auto: uploaded bytes / 4000, i.e. 32 kbps); off by default
+    usage tokens               token-shaped usage ({"type":"tokens",…}: no billed duration)
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import threading
@@ -52,6 +57,9 @@ LONG_TRANSCRIPT = (
     "va bien et que le week-end s'est bien passé pour vous tous."
 )
 CONFIG = {"transcript": SHORT_TRANSCRIPT, "summary": "La réunion de demain est déplacée à 15 h.", "usage": None}
+MEDIA_DIR: list[str] = []
+# MPEG-1 layer III, 128 kbps, 44.1 kHz, stereo, no CRC: 417-byte frames (418 with padding).
+MP3_FRAME_HEADER = bytes([0xFF, 0xFB, 0x90, 0x00])
 
 
 def log(*parts: object) -> None:
@@ -68,18 +76,54 @@ def utf16_len(s: str) -> int:
     return len(s.encode("utf-16-le")) // 2
 
 
+def mp3_bytes(size: int) -> bytes:
+    """An empty ID3v2 tag, then 128 kbps CBR frames (silent payload) filling `size` bytes."""
+    out = bytearray(b"ID3\x04\x00\x00\x00\x00\x00\x00")
+    frame = 0
+    while len(out) < size:
+        # 44.1 kHz: 144 * 128000 / 44100 = 417.96 -> 417 bytes, every other frame padded to 418.
+        padded = frame % 2 == 1
+        header = bytearray(MP3_FRAME_HEADER)
+        if padded:
+            header[2] |= 0x02
+        out += header + bytes((418 if padded else 417) - 4)
+        frame += 1
+    return bytes(out[:size])
+
+
+def wav_bytes(size: int) -> bytes:
+    """A PCM WAV header (8 kHz, 16-bit, mono), then silence filling `size` bytes."""
+    data = max(size - 44, 0)
+    header = b"RIFF" + (36 + data).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little")
+    header += (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + (8000).to_bytes(4, "little")
+    header += (16000).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
+    header += b"data" + data.to_bytes(4, "little")
+    return header + bytes(data)
+
+
 def audio_bytes(filename: str, size: int) -> bytes:
     name = filename.lower()
+    if name.endswith(".mp3"):
+        return mp3_bytes(size)
+    if name.endswith(".wav"):
+        return wav_bytes(size)
     if name.endswith(".bin") or name.endswith(".exe"):
         head = b"MZ\x90\x00" + b"\x00" * 12
-    elif name.endswith(".mp3"):
-        head = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\x00" * 6
-    elif name.endswith(".wav"):
-        head = b"RIFF\x00\x00\x00\x00WAVEfmt "
     else:
         head = b"OggS\x00\x02" + b"\x00" * 10
     size = max(size, len(head))
     return head + bytes((i * 31 + 7) % 251 for i in range(size - len(head)))
+
+
+def media_file(name: str) -> bytes | None:
+    """DIR/NAME from --media-dir (a plain file name only: no directories)."""
+    if not MEDIA_DIR or os.path.basename(name) != name or name in ("", ".", ".."):
+        return None
+    path = os.path.join(MEDIA_DIR[0], name)
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def check_reply_payload(body: dict) -> list[str]:
@@ -236,19 +280,33 @@ class Handler(BaseHTTPRequestHandler):
 
     def cdn(self, path: str, query: dict) -> None:
         filename = urllib.parse.unquote(path[len("/cdn/"):])
-        size = int((query.get("size") or ["48213"])[0])
-        data = audio_bytes(filename, size)
+        source = (query.get("file") or [""])[0]
+        if source:
+            data = media_file(source)
+            if data is None:
+                self.record({"api": "cdn", "method": self.command, "path": path, "status": 404})
+                return self.send(404, raw=b"no such media file", headers={"Content-Type": "text/plain"})
+        else:
+            data = audio_bytes(filename, int((query.get("size") or ["48213"])[0]))
         content_type = "audio/ogg"
         if filename.lower().endswith(".bin"):
             content_type = "application/octet-stream"
         elif filename.lower().endswith(".mp3"):
             content_type = "audio/mpeg"
+        elif filename.lower().endswith(".m4a"):
+            content_type = "audio/mp4"
+        elif filename.lower().endswith(".wav"):
+            content_type = "audio/x-wav"
         rng = self.headers.get("Range")
         entry = {"api": "cdn", "method": self.command, "path": path, "range": rng, "size": len(data)}
         if rng and rng.startswith("bytes="):
             start_s, _, end_s = rng[len("bytes="):].partition("-")
             start = int(start_s or 0)
             end = min(int(end_s) if end_s else len(data) - 1, len(data) - 1)
+            if start >= len(data):
+                entry["status"] = 416
+                self.record(entry)
+                return self.send(416, raw=b"", headers={"Content-Range": f"bytes */{len(data)}"})
             part = data[start : end + 1]
             entry["status"] = 206
             self.record(entry)
@@ -396,7 +454,16 @@ class Handler(BaseHTTPRequestHandler):
             entry["status"] = 200
             answer: dict = {"text": CONFIG["transcript"]}
             usage = CONFIG["usage"]
-            if usage is not None:
+            if usage == "tokens":
+                answer["usage"] = {
+                    "type": "tokens",
+                    "input_tokens": 1200,
+                    "input_token_details": {"audio_tokens": 1100, "text_tokens": 100},
+                    "output_tokens": 40,
+                    "total_tokens": 1240,
+                }
+                entry["usage_shape"] = "tokens"
+            elif usage is not None:
                 if usage == "auto":
                     fields = entry["multipart"].get("fields", {})
                     file_part = fields.get("file") if isinstance(fields, dict) else None
@@ -493,8 +560,8 @@ def run_command(line: str) -> dict:
         value = args[0].lower()
         if value == "off":
             CONFIG["usage"] = None
-        elif value == "auto":
-            CONFIG["usage"] = "auto"
+        elif value in ("auto", "tokens"):
+            CONFIG["usage"] = value
         else:
             CONFIG["usage"] = str(float(value))
         return {"ok": True, "usage": CONFIG["usage"]}
@@ -525,7 +592,10 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8723)
     parser.add_argument("--transcript", default=None)
     parser.add_argument("--summary", default=None)
+    parser.add_argument("--media-dir", default=None, help="serve real audio files by name (?file=NAME)")
     args = parser.parse_args()
+    if args.media_dir:
+        MEDIA_DIR.append(args.media_dir)
     if args.transcript:
         CONFIG["transcript"] = args.transcript
     if args.summary:

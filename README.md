@@ -152,8 +152,11 @@ curl "http://127.0.0.1:8722/control?cmd=voice"                   # a voice MESSA
   `zombie on|off`, `flood <n>`, `panic`; `GET :8722/state` shows the counters.
 - Fake API commands (stdin or `GET :8723/_control?cmd=…`): `inject 429 [seconds|nojson]`, `inject 403 [code]`,
   `inject 500`, `inject 401`, `inject pass`, `inject openai <status>`, `transcript short|long|empty|<text>`,
-  `usage off|auto|<seconds>` (duration-based `usage` in transcription answers); `GET :8723/_requests` lists
-  what it received.
+  `usage off|auto|<seconds>|tokens` (duration- or token-shaped `usage` in transcription answers);
+  `GET :8723/_requests` lists what it received.
+- Fake CDN: `GET :8723/cdn/<name>?size=N` serves synthetic bytes (`.mp3` 128 kbps frames, `.wav` PCM, other
+  names an OGG header without a stated duration); `python tools/fake_apis.py --media-dir DIR` also serves
+  real files as `/cdn/<name>?file=<file in DIR>` (pass their real size to the fake gateway as `size=`).
 - Interactions: `cargo run -p girls-core --example sign_interaction -- <body.json> --curl http://127.0.0.1:8721/interactions`
   prints a signed curl command (fixtures in `core/tests/fixtures/interaction_*.json`).
 - Cron: `curl "http://127.0.0.1:8721/__scheduled?cron=*/15+*+*+*+*"` (`make dev` passes `--test-scheduled`).
