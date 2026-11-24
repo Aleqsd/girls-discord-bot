@@ -27,7 +27,8 @@ wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = ["Crypto", "SubtleCrypto", "CryptoKey", "WorkerGlobalScope",
   "AbortSignal", "Blob", "BlobPropertyBag", "FormData", "ReadableStream", "WritableStream",
-  "WritableStreamDefaultWriter", "StreamPipeOptions", "Response", "MessageEvent", "CloseEvent"] }
+  "WritableStreamDefaultWriter", "StreamPipeOptions", "Response", "MessageEvent", "CloseEvent",
+  "AbortController", "Headers", "Request", "RequestInit", "TransformStream", "ReadableStreamDefaultReader"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await-macro"] }
 base64 = "0.22.1"                        # last-resort encoder only
 
