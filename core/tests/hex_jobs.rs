@@ -178,6 +178,7 @@ fn work_post_complete_round_trips() {
             shadow: false,
             kind: JobKind::Voice,
             origin: Origin::Menu,
+            forbidden_channel: Some("42".to_owned()),
         },
     };
     let json = complete.to_json();

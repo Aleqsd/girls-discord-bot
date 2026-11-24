@@ -91,6 +91,7 @@ fn complete(
         shadow: false,
         kind: JobKind::Voice,
         origin: Origin::Auto,
+        forbidden_channel: None,
     }
 }
 

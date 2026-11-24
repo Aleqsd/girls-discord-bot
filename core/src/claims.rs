@@ -355,6 +355,9 @@ pub struct CompleteRequest {
     pub shadow: bool,
     pub kind: JobKind,
     pub origin: Origin,
+    /// Channel that refused the typing check (403/404, W6): the DO skips it for one hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbidden_channel: Option<String>,
 }
 
 /// `POST /complete` response body.
