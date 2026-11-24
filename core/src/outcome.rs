@@ -579,6 +579,36 @@ pub fn switches_to_private(code: Option<u64>) -> bool {
     matches!(code, Some(50001 | 50013 | 160002))
 }
 
+/// What a Transcrire job writes to its still unused `@original` when the public transcript post
+/// stopped early (a terminal reply error such as 10008 or 50035, a rejected bot token, or the post
+/// tries ran out), so the deferred "is thinking…" answer never stays unresolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuNotice {
+    /// Part of the transcript was published: N4 with the link of the first reply.
+    Published(String),
+    /// Nothing was published: S6 (the F5 error rule, `@original` while it is unused).
+    Failed,
+}
+
+/// `None` unless a menu job's public transcript delivery stopped while `@original` is unused.
+/// `link` is the first public reply of the job, when one exists.
+pub fn menu_notice_after_public_stop(
+    menu: bool,
+    public_transcript: bool,
+    original_used: bool,
+    delivered: bool,
+    link: Option<String>,
+) -> Option<MenuNotice> {
+    if !menu || !public_transcript || original_used {
+        return None;
+    }
+    match link {
+        Some(link) => Some(MenuNotice::Published(link)),
+        None if !delivered => Some(MenuNotice::Failed),
+        None => None,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Consumer log lines (design §9.5). Never pass transcripts, summaries, tokens or signed URLs.
 // ---------------------------------------------------------------------------------------------

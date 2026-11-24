@@ -583,3 +583,36 @@ fn health_reply_run_uses_the_health_nonce() {
     );
     assert!(run.is_done());
 }
+
+#[test]
+fn menu_public_post_stop_resolves_original() {
+    let link = "https://discord.com/channels/g/c/m".to_owned();
+    // Nothing published (for example 404 10008: the target was deleted) → S6 in @original.
+    assert_eq!(
+        menu_notice_after_public_stop(true, true, false, false, None),
+        Some(MenuNotice::Failed)
+    );
+    // Part of it published → N4 with the first reply's link.
+    assert_eq!(
+        menu_notice_after_public_stop(true, true, false, true, Some(link.clone())),
+        Some(MenuNotice::Published(link.clone()))
+    );
+    // @original already used, automatic jobs, private delivery and error posts: nothing to do.
+    assert_eq!(
+        menu_notice_after_public_stop(true, true, true, false, None),
+        None
+    );
+    assert_eq!(
+        menu_notice_after_public_stop(false, true, false, false, None),
+        None
+    );
+    assert_eq!(
+        menu_notice_after_public_stop(true, false, false, false, None),
+        None
+    );
+    // Delivered without a known link: no N4 can be built and S6 would be wrong.
+    assert_eq!(
+        menu_notice_after_public_stop(true, true, false, true, None),
+        None
+    );
+}

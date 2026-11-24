@@ -22,18 +22,19 @@ use girls_core::jobs::{
 use girls_core::openai::{summary_failed_log, TranscriptionText};
 use girls_core::outcome::{
     classify_failure, classify_typing, crash_action, crashed_log, forbidden_channel_log,
-    gave_up_log, host_not_allowed_log, menu_target, not_audio_log, openai_cap_log, posting_log,
-    reply_failed_log, retry_log, retry_unknown_interaction, shadow_job_log, summary_error_log,
-    switches_to_private, transcription_error_log, typing_refresh_allowed, unexpected_error_log,
-    webhook_usable, CrashAction, FailureClass, MenuTarget, MessageType, NonceKind, PostResponse,
-    PostRun, PostStep, RetryPlan, TypingAction, TypingResult, UserText, WaiMiss, WorkFailure,
-    POST_PHASE_MS, TOKEN_REJECTED_LOG, TYPING_REFRESH_MS, WORK_PHASE_MS,
+    gave_up_log, host_not_allowed_log, menu_notice_after_public_stop, menu_target, not_audio_log,
+    openai_cap_log, posting_log, reply_failed_log, retry_log, retry_unknown_interaction,
+    shadow_job_log, summary_error_log, switches_to_private, transcription_error_log,
+    typing_refresh_allowed, unexpected_error_log, webhook_usable, CrashAction, FailureClass,
+    MenuNotice, MenuTarget, MessageType, NonceKind, PostResponse, PostRun, PostStep, RetryPlan,
+    TypingAction, TypingResult, UserText, WaiMiss, WorkFailure, POST_PHASE_MS, TOKEN_REJECTED_LOG,
+    TYPING_REFRESH_MS, WORK_PHASE_MS,
 };
 use girls_core::payloads::{
     channel_reply, ephemeral_followup, transcript_chunk_flags, webhook_edit, FLAG_SUPPRESS_EMBEDS,
 };
 use girls_core::strings::{
-    n2_already_done, n4_published, N3_IN_PROGRESS, N8_DAILY_CAP, S4_HEALTH_REPLY,
+    n2_already_done, n4_published, N3_IN_PROGRESS, N8_DAILY_CAP, S4_HEALTH_REPLY, S6_GENERIC_ERROR,
 };
 use girls_core::whisper::{
     classify_wai_error, gemma_spend, gemma_text, interpret_wai, openai_transcription_timeout_ms,
@@ -713,6 +714,34 @@ async fn publish_notice(run: &Run<'_>, job: &mut Job, reply: Option<&ReplyRef>) 
     }
 }
 
+/// A Transcrire job whose public transcript post stopped early still answers its deferred
+/// interaction (F5 error rule): N4 with the link when part of it went out, else S6 in `@original`.
+async fn resolve_menu_after_public_stop(
+    run: &Run<'_>,
+    job: &mut Job,
+    content: PostContent,
+    delivery: Delivery,
+    delivered: bool,
+    reply: Option<&ReplyRef>,
+) {
+    let link = job.first_reply.as_ref().or(reply).map(ReplyRef::link);
+    let notice = menu_notice_after_public_stop(
+        job.origin == Origin::Menu,
+        content == PostContent::Transcript && delivery == Delivery::Public,
+        job.original_used,
+        delivered,
+        link,
+    );
+    match notice {
+        Some(MenuNotice::Published(_)) => publish_notice(run, job, reply).await,
+        Some(MenuNotice::Failed) => {
+            notify_original(run, job, S6_GENERIC_ERROR.to_owned()).await;
+            job.original_used = true;
+        }
+        None => {}
+    }
+}
+
 /// Ends the post phase of one attachment: `/complete`, a post-only continuation, or a terminal stop.
 #[allow(clippy::too_many_arguments)]
 async fn settle(
@@ -752,6 +781,15 @@ async fn settle(
                     "\u{1FAA6} Posting for message {} gave up after {post_try} post tries",
                     job.message_id
                 ));
+                resolve_menu_after_public_stop(
+                    run,
+                    &mut job,
+                    content,
+                    delivery,
+                    delivered,
+                    reply.as_ref(),
+                )
+                .await;
                 let outcome = outcome_bit(delivery, content, delivered);
                 complete_attachment(run, msg, &job, outcome, reply, usage, false, None).await;
                 return;
@@ -792,12 +830,33 @@ async fn settle(
             delivered,
         } => {
             log::error(reply_failed_log(&job.message_id, status, code));
-            let outcome = outcome_bit(delivery, content, delivered || delivered_before);
+            let delivered = delivered || delivered_before;
+            resolve_menu_after_public_stop(
+                run,
+                &mut job,
+                content,
+                delivery,
+                delivered,
+                reply.as_ref(),
+            )
+            .await;
+            let outcome = outcome_bit(delivery, content, delivered);
             complete_attachment(run, msg, &job, outcome, reply, usage, true, None).await;
         }
         PostEnd::TokenRejected { reply, delivered } => {
             log::error(TOKEN_REJECTED_LOG);
-            let outcome = outcome_bit(delivery, content, delivered || delivered_before);
+            let delivered = delivered || delivered_before;
+            // Interaction webhooks need no bot token: the deferred answer can still be resolved.
+            resolve_menu_after_public_stop(
+                run,
+                &mut job,
+                content,
+                delivery,
+                delivered,
+                reply.as_ref(),
+            )
+            .await;
+            let outcome = outcome_bit(delivery, content, delivered);
             complete_attachment(run, msg, &job, outcome, reply, usage, true, None).await;
         }
         PostEnd::WebhookGone { delivered } => {
