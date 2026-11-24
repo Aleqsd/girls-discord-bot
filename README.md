@@ -10,7 +10,7 @@ Rust Worker, `girls-discord-bot`, built with [workers-rs](https://github.com/clo
 |---|---|
 | A voice message or an audio file (`audio/*`, `application/ogg`, `application/octet-stream`, or a `.ogg .mp3 .wav .m4a .webm` name) in any channel, thread or DM the bot can read | A real reply (no ping) with the transcript quoted (`> …`). Above 400 characters a last line `Résumé : …` is added (`Résumé indisponible pour le moment.` when no summary could be made). Long transcripts are split into up to 8 messages of ≤ 2,000 characters (the 8th ends with `> […] (transcription tronquée)`); the summary is last. Spoiler files (`SPOILER_` name or the spoiler flag) are wrapped in `\|\|…\|\|`. |
 | `!health` or `!ping` (alone in the message, any case) | `Toujours debout, toujours sarcastique. ✅ Essaie encore de me fatiguer.` (at most once per channel per 30 s) |
-| `/healthcheck` | Ephemeral `Tout roule. …` when the gateway is healthy, otherwise `Je réponds, mais la transcription automatique est en pause. …` |
+| `/healthcheck` | Ephemeral `Tout roule. …` when the gateway is healthy and live, otherwise (also in shadow mode, where nothing is posted) `Je réponds, mais la transcription automatique est en pause. …` |
 | **Apps → Transcrire** on a message (message context menu) | Transcribes that message (or the first forwarded message) and posts the transcript publicly as a reply, then confirms ephemerally with a link. Already transcribed → link to the existing reply; running → "déjà en cours"; nowhere to post → the transcript is sent privately. |
 | An audio file the bot cannot handle | `⚠️ I couldn't transcribe \`file\`: …` (too large, request failed, empty transcript) or `⚠️ Something went wrong while processing that voice message.` |
 

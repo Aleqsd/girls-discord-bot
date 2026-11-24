@@ -119,6 +119,14 @@ pub struct HealthAnswer {
     pub healthy: bool,
 }
 
+/// What `/healthcheck` reports (F4): S2 only while the gateway is healthy **and** live. In shadow
+/// mode nothing is posted, so it answers N7, as the rollback "mode shadow" promises (§11.6 level 2).
+/// `/admin/status` and the cron's `/kick` keep the plain gateway predicate, so a shadow canary is
+/// still watched and alerted on.
+pub fn healthcheck_healthy(gateway_healthy: bool, live: bool) -> bool {
+    gateway_healthy && live
+}
+
 // ---------------------------------------------------------------------------------------------
 // Cron watchdog and alerting (F8)
 // ---------------------------------------------------------------------------------------------

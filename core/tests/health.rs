@@ -169,3 +169,12 @@ fn admin_bearer_auth() {
     assert!(!constant_time_eq(b"abc", b"abd"));
     assert!(!constant_time_eq(b"abc", b"ab"));
 }
+
+#[test]
+fn healthcheck_reflects_shadow_mode() {
+    // S2 only for a healthy, live gateway; shadow mode posts nothing, so /healthcheck answers N7.
+    assert!(healthcheck_healthy(true, true));
+    assert!(!healthcheck_healthy(true, false));
+    assert!(!healthcheck_healthy(false, true));
+    assert!(!healthcheck_healthy(false, false));
+}

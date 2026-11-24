@@ -39,7 +39,9 @@ use girls_core::gateway::{
     usage_purge_before, HourlyStats, ADMIN_CLOSE_CODE, CONNECT_TIMEOUT_MS, GATEWAY_LOCATION_HINT,
     GATEWAY_NAME_HEADER, GATEWAY_OBJECT_NAME, INTERACTION_OVER_GATEWAY_LOG, RESUMABLE_CLOSE_CODE,
 };
-use girls_core::health::{decide_kick, AlertState, HealthAnswer, KickAnswer, KickInput};
+use girls_core::health::{
+    decide_kick, healthcheck_healthy, AlertState, HealthAnswer, KickAnswer, KickInput,
+};
 use girls_core::jobs::{
     flush_backoff_ms, outbox_row_expired, plan_batches, wrap_work, Ctx, JobKind, Mode,
     OUTBOX_BATCH_MAX_MESSAGES,
@@ -939,7 +941,10 @@ impl Inner {
             (Method::Get, "/health") => Ok((
                 200,
                 to_json(&HealthAnswer {
-                    healthy: self.machine.borrow().is_healthy(now_ms()),
+                    healthy: healthcheck_healthy(
+                        self.machine.borrow().is_healthy(now_ms()),
+                        self.mode.get() == Mode::Live,
+                    ),
                 }),
             )),
             (Method::Post, "/kick") => self.handle_kick().await,
