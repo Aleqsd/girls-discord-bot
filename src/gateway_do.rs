@@ -43,8 +43,8 @@ use girls_core::health::{
     decide_kick, healthcheck_healthy, AlertState, HealthAnswer, KickAnswer, KickInput,
 };
 use girls_core::jobs::{
-    flush_backoff_ms, outbox_row_expired, plan_batches, wrap_work, Ctx, JobKind, Mode,
-    OUTBOX_BATCH_MAX_MESSAGES,
+    flush_backoff_ms, flush_should_stop, outbox_row_expired, plan_batches, wrap_work, Ctx, JobKind,
+    Mode, OUTBOX_BATCH_MAX_MESSAGES, QUEUE_SEND_TIMEOUT_MS,
 };
 use girls_core::outcome::{outbox_dropped_log, shadow_noop_log};
 use girls_core::Level;
@@ -794,7 +794,16 @@ impl Inner {
                 failed = !live.is_empty();
             }
             Ok(queue) => {
-                for range in plan_batches(&sizes) {
+                // Runs inside the heartbeat alarm: every send has a timeout, and the flush stops
+                // after consecutive failures (a Queues incident) or when its time budget is spent.
+                // Rows not tried keep their attempt counts and wait for the next flush.
+                let started = now_ms();
+                let mut streak = 0u32;
+                'batches: for range in plan_batches(&sizes) {
+                    if flush_should_stop(streak, started, now_ms()) {
+                        failed = true;
+                        break;
+                    }
                     let batch_rows = live.get(range.clone()).unwrap_or_default();
                     let batch_bodies = wrapped.get(range).unwrap_or_default();
                     let messages: Vec<_> = batch_bodies
@@ -805,8 +814,9 @@ impl Inner {
                                 .build()
                         })
                         .collect();
-                    match queue.send_batch(messages).await {
+                    match bounded_send(queue.send_batch(messages)).await {
                         Ok(()) => {
+                            streak = 0;
                             let seqs: Vec<i64> = batch_rows.iter().map(|r| r.seq).collect();
                             if let Err(e) = gateway_sql::outbox_delete(&self.sql, &seqs) {
                                 log::error(format!("\u{1F6D1} Outbox delete failed: {e}"));
@@ -818,11 +828,19 @@ impl Inner {
                                 batch_rows.len()
                             ));
                             for (row, body) in batch_rows.iter().zip(batch_bodies) {
+                                if flush_should_stop(streak, started, now_ms()) {
+                                    failed = true;
+                                    log::warn(format!(
+                                        "\u{1F4EE} Queue sends keep failing; flush paused after {streak} failed rows"
+                                    ));
+                                    break 'batches;
+                                }
                                 let message = MessageBuilder::new(body.clone())
                                     .content_type(QueueContentType::Text)
                                     .build();
-                                match queue.send(message).await {
+                                match bounded_send(queue.send(message)).await {
                                     Ok(()) => {
+                                        streak = 0;
                                         if let Err(e) =
                                             gateway_sql::outbox_delete(&self.sql, &[row.seq])
                                         {
@@ -833,6 +851,7 @@ impl Inner {
                                     }
                                     Err(e) => {
                                         failed = true;
+                                        streak = streak.saturating_add(1);
                                         log::warn(format!(
                                             "\u{1F4EE} Queue send failed for message {}: {e}",
                                             row.message_id
@@ -1166,6 +1185,17 @@ impl Inner {
             mode.as_str()
         ));
         Ok((200, format!("{{\"mode\":\"{}\"}}", mode.as_str())))
+    }
+}
+
+/// A queue `send` / `sendBatch` raced against `QUEUE_SEND_TIMEOUT_MS` (a timeout is a failure).
+async fn bounded_send<F>(send: F) -> std::result::Result<(), String>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    match time::with_timeout(QUEUE_SEND_TIMEOUT_MS, send).await {
+        Some(result) => result.map_err(|e| e.to_string()),
+        None => Err(format!("timed out after {QUEUE_SEND_TIMEOUT_MS} ms")),
     }
 }
 

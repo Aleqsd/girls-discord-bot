@@ -314,3 +314,14 @@ fn outbox_policy() {
     assert!(!outbox_row_expired(0, now - 12 * 3_600_000, now));
     assert!(outbox_row_expired(0, now - 12 * 3_600_000 - 1, now));
 }
+
+#[test]
+fn flush_stops_on_systemic_failures_and_its_time_budget() {
+    let t0 = 1_000_000;
+    assert!(!flush_should_stop(0, t0, t0));
+    assert!(!flush_should_stop(1, t0, t0 + 14_999));
+    assert!(flush_should_stop(FLUSH_MAX_CONSECUTIVE_FAILURES, t0, t0));
+    assert!(flush_should_stop(0, t0, t0 + FLUSH_BUDGET_MS));
+    // Two worst-case sends (timeout each) plus the budget stay well inside a heartbeat interval.
+    assert!(FLUSH_BUDGET_MS + 2 * QUEUE_SEND_TIMEOUT_MS as i64 <= 41_250 - 10_000);
+}

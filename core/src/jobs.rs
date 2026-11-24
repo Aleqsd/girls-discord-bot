@@ -395,6 +395,21 @@ pub const OUTBOX_TTL_MS: i64 = 12 * 3_600_000;
 /// Flush retry backoff: 5 s, 10 s, 20 s … capped at 5 min.
 pub const FLUSH_BACKOFF_BASE_MS: i64 = 5_000;
 pub const FLUSH_BACKOFF_MAX_MS: i64 = 300_000;
+/// Timeout of one `send` / `sendBatch` of the flush (a timed-out send counts as failed; a message
+/// that went through anyway is a duplicate the consumer's `/progress` drops).
+pub const QUEUE_SEND_TIMEOUT_MS: u64 = 5_000;
+/// The flush runs inside the heartbeat alarm: it stops starting new sends after this long, so a
+/// slow Queues incident cannot delay the next heartbeat (41.25 s apart).
+pub const FLUSH_BUDGET_MS: i64 = 15_000;
+/// Consecutive failed sends after which the flush stops for this tick (a systemic failure, not a bad
+/// row); the rows not tried keep their attempt counts and wait for the next flush.
+pub const FLUSH_MAX_CONSECUTIVE_FAILURES: u32 = 2;
+
+/// True when the flush must not start another send.
+pub fn flush_should_stop(consecutive_failures: u32, started_at_ms: i64, now_ms: i64) -> bool {
+    consecutive_failures >= FLUSH_MAX_CONSECUTIVE_FAILURES
+        || now_ms.saturating_sub(started_at_ms) >= FLUSH_BUDGET_MS
+}
 
 /// True when an outbox row must be dropped instead of sent.
 pub fn outbox_row_expired(attempts: u32, created_at: i64, now_ms: i64) -> bool {
