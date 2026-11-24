@@ -1,0 +1,2 @@
+# Audio test fixtures (ffmpeg output): never convert line endings.
+core/tests/fixtures/audio/** binary

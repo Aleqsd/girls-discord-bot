@@ -26,6 +26,7 @@
 pub mod caps;
 pub mod claims;
 pub mod config;
+pub mod container;
 pub mod detect;
 pub mod discord_errors;
 pub mod format;
