@@ -2,7 +2,7 @@
 //! (F11), typing results (W6), posting results (P3), the post-phase runner and the menu delivery rules.
 
 use crate::jobs::MAX_TRIES;
-use crate::nonce::{error_nonce, transcript_nonce};
+use crate::nonce::{error_nonce, health_nonce, transcript_nonce};
 use crate::strings::{
     s5_transcription_error, s9_too_large, S10_REQUEST_FAILED, S11_NO_TEXT, S6_GENERIC_ERROR,
 };
@@ -436,6 +436,8 @@ pub enum NonceKind {
     Transcript,
     /// `e{message_id}{index}` (single message).
     Error,
+    /// `h{message_id}` (the S4 health reply).
+    Health,
 }
 
 /// Pure driver of the post phase: sends chunks in order and decides waits, retries and
@@ -482,6 +484,7 @@ impl PostRun {
         let nonce = match self.nonce_kind {
             NonceKind::Transcript => transcript_nonce(&self.message_id, self.index, k),
             NonceKind::Error => error_nonce(&self.message_id, self.index),
+            NonceKind::Health => health_nonce(&self.message_id),
         };
         Some((k, content, nonce))
     }

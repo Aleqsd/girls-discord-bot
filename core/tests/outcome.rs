@@ -565,3 +565,20 @@ fn consumer_log_lines() {
     assert!(openai_cap_log().starts_with("\u{1F6A6} OPENAI_DAILY_AUDIO_MINUTES_CAP reached"));
     assert!(CLAIM_STORE_UNAVAILABLE_LOG.starts_with("\u{26A0}\u{FE0F} Claim store unavailable"));
 }
+
+#[test]
+fn health_reply_run_uses_the_health_nonce() {
+    let mut run = PostRun::new(
+        "1310000000000000060",
+        0,
+        NonceKind::Health,
+        vec![girls_core::strings::S4_HEALTH_REPLY.to_owned()],
+        0,
+    );
+    assert_eq!(run.current().unwrap().2, "h1310000000000000060");
+    assert_eq!(
+        run.on_response(&PostResponse::ok(200), 0, POST_PHASE_MS),
+        PostStep::Sent
+    );
+    assert!(run.is_done());
+}
