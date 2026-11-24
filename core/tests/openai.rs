@@ -273,7 +273,20 @@ fn transcription_usage_shape_is_logged() {
             "\u{1F9FE} OpenAI transcription answer carries no usage"
         );
     }
-    // A huge or odd usage value is cut for the log (never the transcript).
+    // Each shape has its own hourly gate.
+    assert_eq!(
+        usage_log_key(duration.usage.as_deref()),
+        "openai-usage:duration"
+    );
+    assert_eq!(
+        usage_log_key(tokens.usage.as_deref()),
+        "openai-usage:tokens"
+    );
+    assert_eq!(usage_log_key(None), "openai-usage:none");
+    assert_eq!(usage_log_key(Some("{\"seconds\":3}")), "openai-usage:other");
+    assert_eq!(usage_log_key(Some("{\"type\":7}")), "openai-usage:other");
+    assert_eq!(usage_log_key(Some("{\"note\":\"é…")), "openai-usage:other"); // cut JSON
+                                                                             // A huge or odd usage value is cut for the log (never the transcript).
     let long = format!(r#"{{"text":"a","usage":{{"note":"{}"}}}}"#, "é".repeat(500));
     let r = reply(&long);
     let usage = r.usage.unwrap();

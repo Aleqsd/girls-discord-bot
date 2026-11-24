@@ -260,13 +260,26 @@ pub struct TranscriptionReply {
 pub const USAGE_LOG_MAX_CHARS: usize = 300;
 
 /// `🧾 OpenAI transcription usage: {json}` or `🧾 OpenAI transcription answer carries no usage`
-/// (INFO, hourly). Only a `{"type":"duration",…}` usage lets the audio-minutes cap count the billed
-/// duration; any other shape leaves it with the estimate.
+/// (INFO, at most hourly per shape, see [`usage_log_key`]). Only a `{"type":"duration",…}` usage
+/// lets the audio-minutes cap count the billed duration; any other shape leaves it with the estimate.
 pub fn usage_log(usage: Option<&str>) -> String {
     match usage {
         Some(u) => format!("\u{1F9FE} OpenAI transcription usage: {u}"),
         None => "\u{1F9FE} OpenAI transcription answer carries no usage".to_owned(),
     }
+}
+
+/// Hourly log-gate key of a usage shape (`openai-usage:duration`, `…:tokens`, `…:none`,
+/// `…:other`): a change of shape is logged at once instead of waiting for the hour to pass.
+pub fn usage_log_key(usage: Option<&str>) -> String {
+    let kind = match usage {
+        None => "none".to_owned(),
+        Some(u) => serde_json::from_str::<serde_json::Value>(u)
+            .ok()
+            .and_then(|v| v.get("type")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "other".to_owned()),
+    };
+    format!("openai-usage:{kind}")
 }
 
 fn usage_json(usage: Option<&serde_json::Value>) -> Option<String> {

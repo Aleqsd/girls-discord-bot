@@ -99,8 +99,8 @@ can be overshot about 21× for 6 kbps Opus (≈ 21 h ≈ $5.7 of `gpt-transcribe
 default), and more for silence-compressed audio, bounded only by `MAX_AUDIO_BYTES` and what OpenAI accepts
 in one request. With duration usage, each answer corrects the day's total, so only files already in flight
 (≤ 4 concurrent runs) overshoot. `gpt-transcribe`'s `usage` shape is not documented: the Worker logs it as
-`🧾 OpenAI transcription usage: …` (at most hourly), checked in the provider check (step 1) and the first
-`.mp3` smoke test below.
+`🧾 OpenAI transcription usage: …` (at most hourly per shape), checked in the provider check (step 1) and
+the first `.mp3` smoke test below.
 
 ## Discord application settings
 
