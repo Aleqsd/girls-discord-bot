@@ -198,7 +198,8 @@ Deploys are local (`make deploy`, i.e. `wrangler deploy`); CI only builds and dr
 6. **Cutover**, quickly and in this order:
    1. `PUT /admin/discord/interactions-endpoint`;
    2. stop the VPS bot: `ssh ovh 'sudo systemctl disable --now girls-discord-bot'`;
-   3. `POST /admin/gateway/mode` with `{"mode":"live"}`;
+   3. `POST /admin/gateway/mode` with `{"mode":"live"}` (until then `/healthcheck` answers the "en pause"
+      text: in shadow mode the Worker posts nothing);
    4. `PUT /admin/discord/commands` (after the VPS stopped, so its sync cannot delete `Transcrire`);
    5. smoke tests in a private channel: `!health`, `/healthcheck`, voice notes of 10 s / 40 s / 3 min, a DM, a
       thread, an `.mp3`, a spoiler file, Transcrire (on a transcribed message, an old one, a text, a forward).
