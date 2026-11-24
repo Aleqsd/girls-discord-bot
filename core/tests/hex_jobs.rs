@@ -2,6 +2,7 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use girls_core::claims::CompleteRequest;
+use girls_core::container::{Container, Measured, Trust};
 use girls_core::hex::{hex_decode, hex_decode_array, hex_encode, signed_message};
 use girls_core::jobs::*;
 
@@ -306,76 +307,129 @@ fn upload(size: u64, duration_secs: Option<f64>, is_voice: bool) -> AttachmentJo
     }
 }
 
+fn stated(container: Container, seconds: f64, trust: Trust) -> Measured {
+    Measured {
+        container,
+        seconds,
+        trust,
+    }
+}
+
+fn fits_empty_day(cost: f64) -> bool {
+    girls_core::caps::openai_audio_available(60, 0.0, 0.0, cost)
+}
+
 #[test]
 fn voice_message_cost_is_its_duration() {
     // The fake gateway's voice note: 48,213 bytes declared as 11.9 s (32 kbps plus OGG overhead).
     let note = upload(48_213, Some(11.9), true);
-    assert!((note.cost_seconds() - 12.053_25).abs() < 1e-9);
-    assert_eq!(note.cost_seconds(), note.est_seconds());
+    assert!((note.cost_seconds(None) - 12.053_25).abs() < 1e-9);
+    assert_eq!(note.cost_seconds(None), note.est_seconds());
+    assert_eq!(note.min_cost_seconds(), note.est_seconds());
     // A 45 s note whose bytes are below 32 kbps (VBR, silence): the declared duration counts.
     let note = upload(170_000, Some(45.0), true);
-    assert_eq!(note.cost_seconds(), 45.0);
+    assert_eq!(note.cost_seconds(None), 45.0);
+    // The container only raises it: a bot's "voice message" of Opus at 6 kbps.
+    let low = upload(2_000_000, Some(10.0), true); // 500 s at 32 kbps
+    let ogg = |s| stated(Container::Ogg, s, Trust::Claimed);
+    assert_eq!(low.cost_seconds(Some(&ogg(2_666.0))), 2_666.0);
+    assert_eq!(low.cost_seconds(Some(&ogg(5.0))), 500.0);
 }
 
 #[test]
 fn forged_duration_cannot_hide_a_long_voice_file() {
     // 24 MB of low-bitrate OGG/Opus posted by a bot as a "voice message" of 1 s.
     let forged = upload(24_000_000, Some(1.0), true);
-    assert!(
-        forged.cost_seconds() >= 100.0 * 60.0,
-        "{}",
-        forged.cost_seconds()
-    );
+    let cost = forged.cost_seconds(None);
+    assert!(cost >= 100.0 * 60.0, "{cost}");
     assert!(forged.est_minutes() >= 100.0);
     // Its OpenAI timeout follows the size, not the forged second.
     assert_eq!(
         girls_core::whisper::openai_transcription_timeout_ms(forged.est_minutes()),
         360_000
     );
-    // With the 60 min/day default it is refused on an empty day; a 59/60 day refuses it too.
-    assert!(!girls_core::caps::openai_audio_available(
-        60,
-        0.0,
-        0.0,
-        forged.cost_seconds()
-    ));
+    // With the 60 min/day default it is refused on an empty day (before the container is read: the
+    // smallest possible cost is already too much); a 59/60 day refuses it too.
+    assert!(!fits_empty_day(cost));
+    assert!(!fits_empty_day(forged.min_cost_seconds()));
     assert!(!girls_core::caps::openai_audio_available(
         60,
         59.0 * 60.0,
         0.0,
-        forged.cost_seconds()
+        cost
     ));
-    // A file that is not a voice message still counts its size at 128 kbps.
+    // A plain file of that size whose container states nothing counts its size at 32 kbps.
     let plain = upload(24_000_000, Some(1.0), false);
-    assert_eq!(plain.cost_seconds(), 1_500.0);
+    assert_eq!(plain.cost_seconds(None), 6_000.0);
 }
 
 #[test]
-fn plain_uploads_are_not_over_counted() {
-    // A 15 MB MP3 without duration_secs (Discord sets none for plain uploads): 15.6 min at 128 kbps,
-    // so it is transcribed on an empty day with the 60 min cap (it was refused at 32 kbps: 62.5 min).
+fn plain_uploads_count_what_their_container_states() {
+    let claimed = |c, s| stated(c, s, Trust::Claimed);
+    // The review case: 10 MB of Opus at 6 kbps (3.7 h) uploaded as a plain .ogg. Its size alone said
+    // 625 s at 128 kbps; the Ogg granule says 13,333 s, so it is refused even on an empty day.
+    let talk = upload(10_000_000, None, false);
+    let cost = talk.cost_seconds(Some(&claimed(Container::Ogg, 13_333.3)));
+    assert_eq!(cost, 13_333.3);
+    assert!(!fits_empty_day(cost));
+    // The same bytes with forged headers (1 s) still count the 128 kbps floor: 625 s.
+    assert_eq!(
+        talk.cost_seconds(Some(&claimed(Container::Ogg, 1.0))),
+        625.0
+    );
+    // A 15 MB MP3 at 128 kbps: its frames say 15.6 min, so it is transcribed on an empty day.
     let podcast = upload(15_000_000, None, false);
-    assert_eq!(podcast.cost_seconds(), 937.5);
-    assert!(girls_core::caps::openai_audio_available(
-        60,
-        0.0,
-        0.0,
-        podcast.cost_seconds()
-    ));
-    // The largest allowed upload (25 MiB) fits an empty day as well.
+    let cost = podcast.cost_seconds(Some(&claimed(Container::Mp3, 937.5)));
+    assert_eq!(cost, 937.5);
+    assert!(fits_empty_day(cost));
+    // The largest allowed MP3 (25 MiB at 128 kbps) fits an empty day as well.
     let biggest = upload(26_214_400, None, false);
-    assert!(girls_core::caps::openai_audio_available(
-        60,
-        0.0,
-        0.0,
-        biggest.cost_seconds()
+    assert!(fits_empty_day(
+        biggest.cost_seconds(Some(&claimed(Container::Mp3, 1_638.4)))
     ));
-    // Timeouts keep the generous 32 kbps estimate.
-    assert_eq!(podcast.est_seconds(), 3_750.0);
+    // A file whose container states nothing counts its size at 32 kbps (the design's estimate).
+    assert_eq!(podcast.cost_seconds(None), 3_750.0);
+    assert!(!fits_empty_day(podcast.cost_seconds(None)));
+    // PCM WAV is exact, with no floor: 25 MiB of CD audio is 148.6 s, not 27 min.
+    let wav = upload(26_214_400, None, false);
+    let exact = stated(Container::Wav, 148.6, Trust::Exact);
+    assert_eq!(wav.cost_seconds(Some(&exact)), 148.6);
+    assert_eq!(
+        wav.cost_seconds(Some(&stated(Container::Wav, 148.6, Trust::Claimed))),
+        1_638.4
+    );
     // Small files count at least one minute.
-    assert_eq!(upload(100_000, None, false).cost_seconds(), 60.0);
-    // A declared duration longer than the size estimate is kept.
-    assert_eq!(upload(1_600_000, Some(300.0), false).cost_seconds(), 300.0);
+    assert_eq!(upload(100_000, None, false).cost_seconds(None), 60.0);
+    assert_eq!(
+        upload(100_000, None, false).cost_seconds(Some(&stated(Container::Wav, 3.0, Trust::Exact))),
+        60.0
+    );
+    // A declared duration longer than every estimate is kept.
+    assert_eq!(
+        upload(1_600_000, Some(900.0), false).cost_seconds(None),
+        900.0
+    );
+    assert_eq!(
+        upload(1_600_000, Some(900.0), false).cost_seconds(Some(&claimed(Container::Mp3, 100.0))),
+        900.0
+    );
+    // Before the container is read, only the declared duration and the minute are certain.
+    assert_eq!(podcast.min_cost_seconds(), 60.0);
+    assert_eq!(
+        upload(1_600_000, Some(900.0), false).min_cost_seconds(),
+        900.0
+    );
+    // Timeouts keep the generous 32 kbps estimate, raised by a longer stated duration.
+    assert_eq!(podcast.est_seconds(), 3_750.0);
+    assert_eq!(podcast.timeout_seconds(None), 3_750.0);
+    assert_eq!(
+        podcast.timeout_seconds(Some(&claimed(Container::Mp3, 937.5))),
+        3_750.0
+    );
+    assert_eq!(
+        talk.timeout_seconds(Some(&claimed(Container::Ogg, 13_333.3))),
+        13_333.3
+    );
 }
 
 #[test]

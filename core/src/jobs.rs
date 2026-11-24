@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::caps::day_index;
 use crate::claims::{message_link, CompleteRequest};
+use crate::container::{Measured, Trust};
 use crate::detect::is_spoiler;
 use crate::payloads::ReplyTarget;
 
@@ -82,10 +83,12 @@ pub struct AttachmentJob {
 /// Bytes per audio minute at Discord's voice-message format ("a 1 channel, 48000 Hz, 32kbps Opus
 /// stream in an OGG container").
 pub const BYTES_PER_MINUTE_ESTIMATE: f64 = 240_000.0;
-/// The same rate per second (32 kbps).
+/// The same rate per second (32 kbps): voice messages, and any file whose container states no
+/// duration (the design's `size / 240,000` minutes).
 pub const VOICE_BYTES_PER_SECOND: f64 = BYTES_PER_MINUTE_ESTIMATE / 60.0;
-/// Bitrate assumed for audio files that are not voice messages when estimating OpenAI cost
-/// (128 kbps: MP3/M4A exports; lower-bitrate files are under-counted at most by this ratio).
+/// Floor under a duration that only the file's own headers state (128 kbps, an ordinary MP3/M4A
+/// export): forged headers cannot make a file count less than that. Honest low-bitrate files count
+/// their real, longer duration.
 pub const UPLOAD_BYTES_PER_SECOND: f64 = 16_000.0;
 /// Smallest OpenAI cost counted for an audio file that is not a voice message.
 pub const MIN_UPLOAD_COST_SECONDS: f64 = 60.0;
@@ -114,17 +117,46 @@ impl AttachmentJob {
         self.est_seconds() / 60.0
     }
 
-    /// OpenAI cost estimate in audio seconds (design §5.8): the cap check, and the spend recorded when
-    /// OpenAI reports no billed duration. A voice message is counted at the voice bitrate (never less
-    /// than its size implies, so a forged `duration_secs` cannot hide a long file); any other file at
-    /// 128 kbps with a 60 s minimum, so ordinary MP3/M4A uploads are not counted several times their
-    /// length.
-    pub fn cost_seconds(&self) -> f64 {
+    /// The smallest OpenAI cost [`Self::cost_seconds`] can give, whatever the container states: the
+    /// cap is checked with it before the container is read, so a run that cannot fit reads nothing.
+    pub fn min_cost_seconds(&self) -> f64 {
         if self.is_voice {
             return self.est_seconds();
         }
-        let by_size = (self.size as f64 / UPLOAD_BYTES_PER_SECOND).max(MIN_UPLOAD_COST_SECONDS);
-        self.declared_seconds().map_or(by_size, |d| d.max(by_size))
+        self.declared_seconds()
+            .map_or(MIN_UPLOAD_COST_SECONDS, |d| d.max(MIN_UPLOAD_COST_SECONDS))
+    }
+
+    /// OpenAI cost estimate in audio seconds (design §5.8): the cap check, and the spend recorded when
+    /// OpenAI reports no billed duration. `measured` is the duration the file's container states
+    /// (`container::probe`); declared and measured durations only ever raise the estimate.
+    ///
+    /// - A voice message: never less than its size at the 32 kbps voice bitrate, so a forged
+    ///   `duration_secs` cannot hide a long file.
+    /// - Any other file whose container states a duration: that duration, at least 60 s; when the
+    ///   uploader could have forged it ([`Trust::Claimed`]), never less than the size at 128 kbps.
+    ///   A 10 MB Opus file at 6 kbps counts its 3.7 h; a 15 MB MP3 at 128 kbps its 15.6 min.
+    /// - Any other file without one: the size at 32 kbps, at least 60 s.
+    pub fn cost_seconds(&self, measured: Option<&Measured>) -> f64 {
+        let size = self.size as f64;
+        let declared = self.declared_seconds().unwrap_or(0.0);
+        let stated = measured.map_or(0.0, |m| m.seconds);
+        if self.is_voice {
+            return declared.max(size / VOICE_BYTES_PER_SECOND).max(stated);
+        }
+        let floor = match measured {
+            Some(m) if m.trust == Trust::Exact => 0.0,
+            Some(_) => size / UPLOAD_BYTES_PER_SECOND,
+            None => size / VOICE_BYTES_PER_SECOND,
+        };
+        declared.max(stated).max(floor).max(MIN_UPLOAD_COST_SECONDS)
+    }
+
+    /// Duration the OpenAI timeout is scaled with once the container was read: the longer of
+    /// [`Self::est_seconds`] and the duration it states.
+    pub fn timeout_seconds(&self, measured: Option<&Measured>) -> f64 {
+        let est = self.est_seconds();
+        measured.map_or(est, |m| est.max(m.seconds))
     }
 }
 

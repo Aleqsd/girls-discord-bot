@@ -1,11 +1,13 @@
-//! Attachment fetches from Discord's CDN (F2 W4, W7, W8): host allow-list, the 16-byte signature
-//! sniff, whole-body downloads kept as a JS `ArrayBuffer` (bytes never enter wasm), open streams for
-//! stream mode, and the native base64 cascade.
+//! Attachment fetches from Discord's CDN (F2 W4, W7, W8, W9): host allow-list, Range windows (the
+//! head for the signature sniff, and the windows of the container probe), whole-body downloads kept
+//! as a JS `ArrayBuffer` (bytes never enter wasm), open streams for stream mode, and the native
+//! base64 cascade.
 
 use std::cell::Cell;
 
 use girls_core::config::Config;
-use girls_core::detect::{cdn_url_allowed, parse_url, sniff_audio, SNIFF_BYTES};
+use girls_core::container::{probe, Measured, Probe, Window, MAX_WINDOWS};
+use girls_core::detect::{cdn_url_allowed, parse_url};
 use girls_core::outcome::WorkFailure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -13,8 +15,8 @@ use wasm_bindgen_futures::JsFuture;
 use crate::log;
 use crate::net::{self, Budget, NetError, Resp};
 
-/// Signature sniff timeout.
-pub const SNIFF_TIMEOUT_MS: u64 = 10_000;
+/// Timeout of one Range request (the head window, the container probe's other windows).
+pub const RANGE_TIMEOUT_MS: u64 = 10_000;
 /// Whole-body download timeout (base64 mode, buffered uploads).
 pub const DOWNLOAD_TIMEOUT_MS: u64 = 30_000;
 
@@ -67,14 +69,13 @@ async fn get(
     Ok(resp)
 }
 
-/// W7: the first 16 bytes (`Range: bytes=0-15`); true when they look like audio or video. When the
-/// range is ignored, the body is cancelled after the first bytes.
-pub async fn sniff(url: &str, budget: &Budget) -> Result<bool, WorkFailure> {
-    let resp = get(url, &[("Range", "bytes=0-15")], SNIFF_TIMEOUT_MS, budget).await?;
-    let mut head: Vec<u8> = Vec::with_capacity(SNIFF_BYTES);
+/// Reads at most `max` bytes of the body into wasm, then cancels the rest of the transfer. A body
+/// that fails midway gives the bytes read so far.
+async fn read_prefix(resp: &Resp, max: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(max.min(65_536));
     if let Some(body) = resp.body() {
         let reader: web_sys::ReadableStreamDefaultReader = body.get_reader().unchecked_into();
-        while head.len() < SNIFF_BYTES {
+        while out.len() < max {
             let chunk = match JsFuture::from(reader.read()).await {
                 Ok(c) => c,
                 Err(_) => break,
@@ -89,14 +90,114 @@ pub async fn sniff(url: &str, budget: &Budget) -> Result<bool, WorkFailure> {
             let Ok(value) = js_sys::Reflect::get(&chunk, &"value".into()) else {
                 break;
             };
-            let bytes = js_sys::Uint8Array::new(&value).to_vec();
-            let room = SNIFF_BYTES - head.len();
-            head.extend(bytes.into_iter().take(room));
+            let bytes = js_sys::Uint8Array::new(&value);
+            let room = u32::try_from(max - out.len()).unwrap_or(u32::MAX);
+            out.extend(bytes.subarray(0, bytes.length().min(room)).to_vec());
         }
         let _ = reader.cancel();
     }
     resp.cancel();
-    Ok(sniff_audio(&head))
+    out
+}
+
+/// The first byte position of a `Content-Range: bytes first-last/total` header.
+fn content_range_start(header: Option<&str>) -> Option<u64> {
+    let rest = header?.trim().strip_prefix("bytes")?.trim_start();
+    rest.split('-').next()?.trim().parse().ok()
+}
+
+/// `len` bytes at `offset` (`Range: bytes=offset-(offset+len-1)`), read into wasm: the head window
+/// (W7 signature sniff, container probe) and the probe's other windows. `Ok(None)` when the CDN
+/// cannot serve that range: a 416, another range than the one asked for, or a whole-body 200 for a
+/// window that does not start the file (a 200 for the head is read up to `len` bytes, then
+/// cancelled). CDN errors are the download's (`CdnStatus`, `CdnNetwork`).
+pub async fn range(
+    url: &str,
+    offset: u64,
+    len: u64,
+    budget: &Budget,
+) -> Result<Option<Vec<u8>>, WorkFailure> {
+    if len == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let header = format!("bytes={offset}-{}", offset.saturating_add(len - 1));
+    let resp = match get(url, &[("Range", &header)], RANGE_TIMEOUT_MS, budget).await {
+        Ok(r) => r,
+        Err(WorkFailure::CdnStatus(416)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let usable = if resp.status() == 206 {
+        content_range_start(resp.header("content-range").as_deref()) == Some(offset)
+    } else {
+        offset == 0
+    };
+    if !usable {
+        resp.cancel();
+        return Ok(None);
+    }
+    let max = usize::try_from(len).unwrap_or(usize::MAX);
+    Ok(Some(read_prefix(&resp, max).await))
+}
+
+/// Where the container probe reads the file.
+pub enum ProbeSource<'a> {
+    /// The base64-mode download, still in JS memory: each window is copied out of it.
+    Buffer(&'a js_sys::ArrayBuffer),
+    /// Range requests to the CDN.
+    Cdn(&'a str),
+}
+
+/// Bytes `offset..offset + len` of a JS `ArrayBuffer` (clipped to its length), copied into wasm.
+fn buffer_window(data: &js_sys::ArrayBuffer, offset: u64, len: u64) -> Vec<u8> {
+    let total = data.byte_length();
+    let start = u32::try_from(offset).unwrap_or(u32::MAX).min(total);
+    let end = u32::try_from(offset.saturating_add(len))
+        .unwrap_or(u32::MAX)
+        .min(total);
+    js_sys::Uint8Array::new(data).subarray(start, end).to_vec()
+}
+
+/// W9: the duration the file's container states (`girls_core::container::probe`), for the OpenAI
+/// cost. Reads the head window unless the caller already holds it, then each window the probe asks
+/// for, at most `MAX_WINDOWS` in all (≤ 2 more Range requests). CDN failures are the download's
+/// failures; a range the CDN cannot serve ends the probe without a duration.
+pub async fn measure(
+    source: ProbeSource<'_>,
+    size: u64,
+    head: Option<Vec<u8>>,
+    budget: &Budget,
+) -> Result<Option<Measured>, WorkFailure> {
+    let mut held: Vec<(u64, Vec<u8>)> = Vec::with_capacity(MAX_WINDOWS);
+    if let Some(head) = head {
+        held.push((0, head));
+    }
+    loop {
+        let next = {
+            let windows: Vec<Window<'_>> = held
+                .iter()
+                .map(|(offset, bytes)| Window {
+                    offset: *offset,
+                    bytes,
+                })
+                .collect();
+            probe(size, &windows)
+        };
+        let (offset, len) = match next {
+            Probe::Done(measured) => return Ok(measured),
+            Probe::Need { offset, len } => (offset, len),
+        };
+        if held.len() >= MAX_WINDOWS {
+            return Ok(None);
+        }
+        let bytes = match &source {
+            ProbeSource::Buffer(data) => Some(buffer_window(data, offset, len)),
+            ProbeSource::Cdn(url) => range(url, offset, len, budget).await?,
+        };
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        held.push((offset, bytes));
+    }
 }
 
 /// A downloaded body, kept in JS memory.

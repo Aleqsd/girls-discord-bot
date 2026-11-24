@@ -22,14 +22,6 @@ use crate::upload::{form_from_buffer, StreamedBody};
 /// Wait before the in-invocation retry when no usable `Retry-After` is given.
 const RETRY_WAIT_MS: u64 = 1_000;
 
-/// Where the first transcription attempt gets its audio.
-pub enum Source {
-    /// The base64-mode download, still in JS memory.
-    Buffer(js_sys::ArrayBuffer),
-    /// An already open CDN response (its body is piped or buffered).
-    Open(Resp),
-}
-
 /// What one transcription needs.
 pub struct TranscribeInput<'a> {
     pub url: &'a str,
@@ -101,24 +93,21 @@ impl OpenAi {
         format!("{}{path}", self.base)
     }
 
-    /// W9: transcription with one in-invocation retry when the work-phase deadline allows it.
-    /// An `Empty` text is S5 + S11 for the caller.
+    /// W9: transcription with one in-invocation retry when the work-phase deadline allows it. The
+    /// audio comes from the base64-mode `buffer` when there is one (FormData + Blob), else from a
+    /// fresh CDN download per attempt (streamed, or buffered per the upload plan). An `Empty` text
+    /// is S5 + S11 for the caller.
     pub async fn transcribe(
         &self,
         input: &TranscribeInput<'_>,
-        first: Option<Source>,
         buffer: Option<&js_sys::ArrayBuffer>,
         deadline_ms: i64,
     ) -> TranscribeOutcome {
-        let mut source = first;
         let mut attempt = 0u32;
         let mut unsettled_attempts = 0u32;
         loop {
             attempt += 1;
-            let src = source
-                .take()
-                .or_else(|| buffer.map(|b| Source::Buffer(b.clone())));
-            let err = match self.transcribe_once(input, src).await {
+            let err = match self.transcribe_once(input, buffer).await {
                 Ok(reply) => {
                     return TranscribeOutcome {
                         result: Ok(reply),
@@ -172,25 +161,16 @@ impl OpenAi {
     async fn prepare(
         &self,
         input: &TranscribeInput<'_>,
-        source: Option<Source>,
+        buffer: Option<&js_sys::ArrayBuffer>,
     ) -> Result<Prepared, AttemptError> {
-        let resp = match source {
-            Some(Source::Buffer(data)) => {
-                return form_from_buffer(
-                    &data,
-                    input.filename,
-                    input.mime,
-                    input.model,
-                    input.locale,
-                )
+        if let Some(data) = buffer {
+            return form_from_buffer(data, input.filename, input.mime, input.model, input.locale)
                 .map(Prepared::Form)
                 .map_err(|e| AttemptError::Network(net::js_error_message(&e)));
-            }
-            Some(Source::Open(resp)) => resp,
-            None => media::open(input.url, input.timeout_ms, &self.budget)
-                .await
-                .map_err(AttemptError::Work)?,
-        };
+        }
+        let resp = media::open(input.url, input.timeout_ms, &self.budget)
+            .await
+            .map_err(AttemptError::Work)?;
         match upload_plan(
             false,
             input.mode,
@@ -242,9 +222,9 @@ impl OpenAi {
     async fn transcribe_once(
         &self,
         input: &TranscribeInput<'_>,
-        source: Option<Source>,
+        buffer: Option<&js_sys::ArrayBuffer>,
     ) -> Result<TranscriptionReply, AttemptError> {
-        let prepared = self.prepare(input, source).await?;
+        let prepared = self.prepare(input, buffer).await?;
         let auth = format!("Bearer {}", self.key);
         let url = self.url(TRANSCRIPTIONS_PATH);
         let result = match prepared {

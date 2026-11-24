@@ -12,7 +12,8 @@ use girls_core::claims::{
     OUTCOME_PRIVATE, OUTCOME_PUBLIC,
 };
 use girls_core::config::{Config, WhisperInput};
-use girls_core::detect::{mime_for, url_host};
+use girls_core::container::{duration_log, HEAD_BYTES};
+use girls_core::detect::{mime_for, sniff_audio, url_host};
 use girls_core::discord_errors::pacing_delay_ms;
 use girls_core::format::{render_chunks, sanitize_summary, summary_requested, SummaryState};
 use girls_core::jobs::{
@@ -51,9 +52,9 @@ use crate::discord::{created_message_ids, ApiResponse, Discord, FetchTransport};
 use crate::env;
 use crate::gateway_do;
 use crate::log;
-use crate::media::{self, Buffer};
+use crate::media::{self, Buffer, ProbeSource};
 use crate::net::{Budget, NetError, Resp};
-use crate::openai::{OpenAi, Source, TranscribeInput};
+use crate::openai::{OpenAi, TranscribeInput};
 use crate::time::{self, now_ms};
 use crate::wai::{self, WhisperAudio};
 
@@ -934,8 +935,13 @@ enum Audio {
 }
 
 enum FirstStep {
-    Sniff(Result<bool, WorkFailure>),
+    /// The head window: the W7 signature sniff of an octet-only file, and the start of the container
+    /// probe of a file going to OpenAI.
+    Head(Result<Option<Vec<u8>>, WorkFailure>),
+    /// The audio for Workers AI.
     Audio(Result<Audio, WorkFailure>),
+    /// Nothing to fetch: OpenAI is the route and it cannot be used (shadow mode, or the cap is
+    /// reached whatever the file's duration).
     Nothing,
 }
 
@@ -960,21 +966,16 @@ fn openai_available(run: &Run<'_>, ctx: &Ctx, cost_seconds: f64, shadow: bool) -
     )
 }
 
-/// Downloads or opens the audio for the chosen route (`Content-Length` checked against the limit).
-async fn fetch_audio(
-    run: &Run<'_>,
-    att: &AttachmentJob,
-    route: TranscriptionRoute,
-) -> Result<Audio, WorkFailure> {
+/// Downloads (base64 mode) or opens (stream mode) the audio for Workers AI (`Content-Length` checked
+/// against the limit). An OpenAI upload fetches its own body once the cost check passed.
+async fn fetch_audio(run: &Run<'_>, att: &AttachmentJob) -> Result<Audio, WorkFailure> {
     let cfg = run.cfg;
     let max = cfg.max_audio_bytes;
-    match (route, cfg.whisper_audio_input) {
-        (TranscriptionRoute::WorkersAi, WhisperInput::Base64) => {
-            media::download(&att.url, max, &run.budget)
-                .await
-                .map(Audio::Buffer)
-        }
-        (TranscriptionRoute::WorkersAi, WhisperInput::Stream) => {
+    match cfg.whisper_audio_input {
+        WhisperInput::Base64 => media::download(&att.url, max, &run.budget)
+            .await
+            .map(Audio::Buffer),
+        WhisperInput::Stream => {
             let resp =
                 media::open(&att.url, whisper_timeout_ms(att.est_minutes()), &run.budget).await?;
             if resp.content_length().is_some_and(|len| len > max) {
@@ -983,12 +984,15 @@ async fn fetch_audio(
             }
             Ok(Audio::Open(resp))
         }
-        (TranscriptionRoute::OpenAi, _) => {
-            let timeout = openai_transcription_timeout_ms(att.est_minutes());
-            media::open(&att.url, timeout, &run.budget)
-                .await
-                .map(Audio::Open)
-        }
+    }
+}
+
+/// Size of the head window: the whole file when it is smaller.
+fn head_len(att: &AttachmentJob) -> u64 {
+    if att.size == 0 {
+        HEAD_BYTES
+    } else {
+        att.size.min(HEAD_BYTES)
     }
 }
 
@@ -1033,7 +1037,9 @@ async fn transcribe(
             now,
         )
     });
-    let openai_ok = openai_available(run, ctx, att.cost_seconds(), shadow);
+    // Before the container is read, only the smallest cost it could give is known: when even that
+    // does not fit the cap (or in shadow mode), an OpenAI-bound file is not fetched at all.
+    let openai_possible = openai_available(run, ctx, att.min_cost_seconds(), shadow);
     // W6: the typing check starts first and is joined with the first network step, before any AI.
     let typing_wanted = job.origin == Origin::Auto && !shadow;
     let typing = async {
@@ -1044,12 +1050,12 @@ async fn transcribe(
         }
     };
     let first = async {
-        if att.octet_only {
-            FirstStep::Sniff(media::sniff(&att.url, &run.budget).await)
-        } else if route == TranscriptionRoute::OpenAi && !openai_ok {
+        if att.octet_only || (route == TranscriptionRoute::OpenAi && openai_possible) {
+            FirstStep::Head(media::range(&att.url, 0, head_len(att), &run.budget).await)
+        } else if route == TranscriptionRoute::OpenAi {
             FirstStep::Nothing
         } else {
-            FirstStep::Audio(fetch_audio(run, att, route).await)
+            FirstStep::Audio(fetch_audio(run, att).await)
         }
     };
     let (typing_result, first) = join(typing, first).await;
@@ -1076,9 +1082,7 @@ async fn transcribe(
     let remaining_ms = u64::try_from(deadline.saturating_sub(now_ms())).unwrap_or(0);
     let work = time::with_timeout(
         remaining_ms,
-        transcribe_rest(
-            run, ctx, job, att, route, openai_ok, first, deadline, &mut usage,
-        ),
+        transcribe_rest(run, ctx, job, att, route, first, deadline, &mut usage),
     );
     let result = if typing_wanted {
         let refresher = typing_refresher(run, &job.channel_id);
@@ -1097,6 +1101,15 @@ async fn transcribe(
     }
 }
 
+/// W9 refusal: OpenAI cannot be used (shadow mode, or the audio-minutes cap); the outcome follows the
+/// Workers AI miss (F2 table). The cap warning is logged at most once per hour.
+fn openai_unavailable(shadow: bool, miss: WaiMiss) -> Failure {
+    if !shadow && gate_allows("openai-cap") {
+        log::warn(openai_cap_log());
+    }
+    Failure::Work(WorkFailure::OpenAiUnavailable(miss))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn transcribe_rest(
     run: &Run<'_>,
@@ -1104,25 +1117,27 @@ async fn transcribe_rest(
     job: &Job,
     att: &AttachmentJob,
     route: TranscriptionRoute,
-    openai_ok: bool,
     first: FirstStep,
     deadline: i64,
     usage: &mut Usage,
 ) -> Result<Transcribed, Failure> {
     let cfg = run.cfg;
     let filename = att.filename.as_str();
-    // W7: the signature sniff result, then the audio itself.
+    // W7: the signature sniff on the head window, then the audio for Workers AI (an OpenAI upload
+    // fetches its body itself, after the cost check).
+    let mut head: Option<Vec<u8>> = None;
     let audio = match first {
-        FirstStep::Sniff(Err(f)) | FirstStep::Audio(Err(f)) => return Err(Failure::Work(f)),
-        FirstStep::Sniff(Ok(false)) => {
-            log::info(not_audio_log(filename));
-            return Err(Failure::Work(WorkFailure::NotAudio));
-        }
-        FirstStep::Sniff(Ok(true)) => {
-            if route == TranscriptionRoute::OpenAi && !openai_ok {
-                None
+        FirstStep::Head(Err(f)) | FirstStep::Audio(Err(f)) => return Err(Failure::Work(f)),
+        FirstStep::Head(Ok(bytes)) => {
+            if att.octet_only && !sniff_audio(bytes.as_deref().unwrap_or_default()) {
+                log::info(not_audio_log(filename));
+                return Err(Failure::Work(WorkFailure::NotAudio));
+            }
+            head = bytes;
+            if route == TranscriptionRoute::WorkersAi {
+                Some(fetch_audio(run, att).await.map_err(Failure::Work)?)
             } else {
-                Some(fetch_audio(run, att, route).await.map_err(Failure::Work)?)
+                None
             }
         }
         FirstStep::Audio(Ok(a)) => Some(a),
@@ -1134,7 +1149,6 @@ async fn transcribe_rest(
     let locale = cfg.default_voice_locale.as_deref();
     let mut miss = WaiMiss::Other;
     let mut buffer: Option<js_sys::ArrayBuffer> = None;
-    let mut open_for_openai: Option<Resp> = None;
     // The audio duration Whisper measured, when it ran: a better OpenAI cost than any estimate.
     let mut measured_seconds: Option<f64> = None;
 
@@ -1209,25 +1223,37 @@ async fn transcribe_rest(
                 miss = class.miss();
             }
         }
-    } else {
-        match audio {
-            Some(Audio::Open(resp)) => open_for_openai = Some(resp),
-            Some(Audio::Buffer(b)) => buffer = Some(b.data),
-            None => {}
-        }
     }
 
-    // W9: OpenAI, unless unavailable (shadow mode or the daily audio-minutes cap). The cap is checked
-    // again right before the upload, with the spend other runs of this isolate added meanwhile.
-    let cost = measured_seconds.unwrap_or_else(|| att.cost_seconds());
-    if !openai_ok || !openai_available(run, ctx, cost, job.is_shadow()) {
-        if let Some(r) = open_for_openai {
-            r.cancel();
+    // W9: OpenAI, unless unavailable: shadow mode, or the daily audio-minutes cap. The cost is the
+    // duration Whisper measured; else the duration the file's container states (§5.8: the head and
+    // at most two more Range windows, or the base64-mode buffer), which honest low-bitrate files
+    // cannot hide. The cap is checked with it right before the upload, with the spend other runs of
+    // this isolate added meanwhile.
+    let shadow = job.is_shadow();
+    let (cost, timeout_seconds) = match measured_seconds {
+        Some(m) => (m, est_seconds.max(m)),
+        None => {
+            if !openai_available(run, ctx, att.min_cost_seconds(), shadow) {
+                return Err(openai_unavailable(shadow, miss));
+            }
+            let source = match &buffer {
+                Some(data) => ProbeSource::Buffer(data),
+                None => ProbeSource::Cdn(&att.url),
+            };
+            let size = buffer
+                .as_ref()
+                .map_or(att.size, |data| u64::from(data.byte_length()));
+            let measured = media::measure(source, size, head, &run.budget)
+                .await
+                .map_err(Failure::Work)?;
+            let cost = att.cost_seconds(measured.as_ref());
+            log::debug(duration_log(filename, measured.as_ref(), cost));
+            (cost, att.timeout_seconds(measured.as_ref()))
         }
-        if !job.is_shadow() && gate_allows("openai-cap") {
-            log::warn(openai_cap_log());
-        }
-        return Err(Failure::Work(WorkFailure::OpenAiUnavailable(miss)));
+    };
+    if !openai_available(run, ctx, cost, shadow) {
+        return Err(openai_unavailable(shadow, miss));
     }
     let Some(key) = env::secret(run.env, "OPENAI_API_KEY") else {
         log::error("\u{1F6D1} OPENAI_API_KEY is not set; OpenAI fallback unavailable");
@@ -1243,21 +1269,14 @@ async fn transcribe_rest(
         att_size: att.size,
         max_audio_bytes: cfg.max_audio_bytes,
         mode: cfg.openai_upload_mode,
-        timeout_ms: openai_transcription_timeout_ms(att.est_minutes()),
+        timeout_ms: openai_transcription_timeout_ms(timeout_seconds / 60.0),
     };
     // Reserved before the upload, so concurrent runs of this isolate see it, and kept in this
     // attachment's usage if the work phase ends while OpenAI may still bill the request.
     let reservation = charge(&spend_key, cost, 0.0);
     usage.openai_audio_seconds += cost;
     let started = now_ms();
-    let outcome = client
-        .transcribe(
-            &input,
-            open_for_openai.map(Source::Open),
-            buffer.as_ref(),
-            deadline,
-        )
-        .await;
+    let outcome = client.transcribe(&input, buffer.as_ref(), deadline).await;
     let ms = now_ms() - started;
     if let Ok(reply) = &outcome.result {
         if gate_allows("openai-usage") {
