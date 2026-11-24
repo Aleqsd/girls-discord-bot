@@ -201,7 +201,8 @@ impl ExpiringSet {
         if self.until.len() >= 256 {
             self.until.retain(|_, t| *t > now_ms);
         }
-        self.until.insert(key.to_owned(), now_ms.saturating_add(ttl_ms));
+        self.until
+            .insert(key.to_owned(), now_ms.saturating_add(ttl_ms));
     }
 
     pub fn len(&self) -> usize {

@@ -410,7 +410,8 @@ pub fn plan_batches(sizes: &[usize]) -> Vec<std::ops::Range<usize>> {
     let mut bytes = 0usize;
     for (i, &size) in sizes.iter().enumerate() {
         let count = i - start;
-        if count > 0 && (count >= OUTBOX_BATCH_MAX_MESSAGES || bytes + size > OUTBOX_BATCH_MAX_BYTES)
+        if count > 0
+            && (count >= OUTBOX_BATCH_MAX_MESSAGES || bytes + size > OUTBOX_BATCH_MAX_BYTES)
         {
             out.push(start..i);
             start = i;

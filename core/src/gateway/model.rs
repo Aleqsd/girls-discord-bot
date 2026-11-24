@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use std::fmt;
 use std::marker::PhantomData;
 
-use serde::de::{self, value::MapAccessDeserializer, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    self, value::MapAccessDeserializer, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde::Deserialize;
 
 use crate::detect::{is_health_command, is_voice, is_voice_message, octet_only, AttachmentMeta};
@@ -92,7 +94,8 @@ pub(crate) fn opt_cow<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Cow<'de,
 
 /// String field defaulting to `""`.
 pub(crate) fn cow_or_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Cow<'de, str>, D::Error> {
-    Ok(d.deserialize_any(OptCowVisitor)?.unwrap_or(Cow::Borrowed("")))
+    Ok(d.deserialize_any(OptCowVisitor)?
+        .unwrap_or(Cow::Borrowed("")))
 }
 
 /// Number visitor: integers, finite floats and numeric strings.
@@ -445,8 +448,12 @@ impl fmt::Display for ModelError {
     }
 }
 
-/// Lenient typed parse of a `MESSAGE_CREATE` `d`; only a missing `id` or invalid JSON fail.
+/// Lenient typed parse of a `MESSAGE_CREATE` `d`; only a missing `id` or invalid JSON (or a `d` that
+/// is not an object) fail.
 pub fn parse_message_create(d: &str) -> Result<MessageCreate<'_>, ModelError> {
+    if !d.trim_start().starts_with('{') {
+        return Err(ModelError::Json("d is not an object".to_owned()));
+    }
     let msg: MessageCreate<'_> =
         serde_json::from_str(d).map_err(|e| ModelError::Json(e.to_string()))?;
     if msg.id.is_empty() {
@@ -593,7 +600,10 @@ pub fn already_claimed_log(message_id: &str) -> String {
 
 /// `🧩 Unparseable MESSAGE_CREATE {id}` (ERROR).
 pub fn unparseable_log(message_id: Option<&str>) -> String {
-    format!("\u{1F9E9} Unparseable MESSAGE_CREATE {}", message_id.unwrap_or("?"))
+    format!(
+        "\u{1F9E9} Unparseable MESSAGE_CREATE {}",
+        message_id.unwrap_or("?")
+    )
 }
 
 /// `📮 Queued {kind} job for message {id}` (INFO).

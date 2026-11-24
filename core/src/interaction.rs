@@ -8,11 +8,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::claims::{ClaimResponse, ClaimResult};
 use crate::detect::is_voice;
-use crate::gateway::model::{cow_or_empty, lenient_obj, lenient_vec, opt_cow, opt_obj, opt_u8, Attachment, Author};
+use crate::gateway::model::{
+    cow_or_empty, lenient_obj, lenient_vec, opt_cow, opt_obj, opt_u8, Attachment, Author,
+};
 use crate::jobs::{InteractionRef, Job, JobKind, Mode, Origin, MAX_JOB_ATTACHMENTS};
 use crate::strings::{
-    n2_already_done, s5_transcription_error, s9_too_large, HEALTHCHECK_NAME, N1_NO_AUDIO, N3_IN_PROGRESS,
-    N5_UNKNOWN_COMMAND, N7_GATEWAY_PAUSED, N8_DAILY_CAP, S2_HEALTHCHECK_OK, TRANSCRIRE_NAME,
+    n2_already_done, s5_transcription_error, s9_too_large, HEALTHCHECK_NAME, N1_NO_AUDIO,
+    N3_IN_PROGRESS, N5_UNKNOWN_COMMAND, N7_GATEWAY_PAUSED, N8_DAILY_CAP, S2_HEALTHCHECK_OK,
+    TRANSCRIRE_NAME,
 };
 use crate::text::truncate_utf16;
 
@@ -50,10 +53,14 @@ pub const DEFERRED_EPHEMERAL: &str = "{\"type\":5,\"data\":{\"flags\":64}}";
 
 /// Checks the signature headers **before** the body is read: `X-Signature-Ed25519` must be 128 hex
 /// characters and `X-Signature-Timestamp` 1–20 ASCII digits. Returns the decoded signature.
-pub fn check_signature_headers(signature: Option<&str>, timestamp: Option<&str>) -> Option<[u8; 64]> {
+pub fn check_signature_headers(
+    signature: Option<&str>,
+    timestamp: Option<&str>,
+) -> Option<[u8; 64]> {
     let sig = signature?;
     let ts = timestamp?;
-    if sig.len() != 128 || ts.is_empty() || ts.len() > 20 || !ts.bytes().all(|b| b.is_ascii_digit()) {
+    if sig.len() != 128 || ts.is_empty() || ts.len() > 20 || !ts.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     crate::hex::hex_decode_array::<64>(sig)
@@ -236,7 +243,11 @@ fn parse_permissions(s: Option<&str>) -> u128 {
 /// May the bot post the transcript publicly as a reply? The bot DM always; ADMINISTRATOR; else
 /// VIEW_CHANNEL and READ_MESSAGE_HISTORY, plus SEND_MESSAGES_IN_THREADS in threads (types 10, 11, 12)
 /// or SEND_MESSAGES elsewhere.
-pub fn can_post_public(app_permissions: Option<&str>, channel_type: Option<u8>, context: Option<u8>) -> bool {
+pub fn can_post_public(
+    app_permissions: Option<&str>,
+    channel_type: Option<u8>,
+    context: Option<u8>,
+) -> bool {
     if context == Some(CONTEXT_BOT_DM) {
         return true;
     }
@@ -265,7 +276,11 @@ pub enum TranscrirePlan {
 }
 
 /// F5 steps 1–5 (pure part).
-pub fn transcrire_plan(interaction: &Interaction<'_>, max_audio_bytes: u64, now_ms: i64) -> TranscrirePlan {
+pub fn transcrire_plan(
+    interaction: &Interaction<'_>,
+    max_audio_bytes: u64,
+    now_ms: i64,
+) -> TranscrirePlan {
     let Some(target) = interaction.target() else {
         return TranscrirePlan::NoAudio;
     };
@@ -276,7 +291,9 @@ pub fn transcrire_plan(interaction: &Interaction<'_>, max_audio_bytes: u64, now_
     if candidates.iter().all(|a| a.size > max_audio_bytes) {
         let lines: Vec<String> = candidates
             .iter()
-            .map(|a| s5_transcription_error(&a.filename, &s9_too_large(&a.filename, max_audio_bytes)))
+            .map(|a| {
+                s5_transcription_error(&a.filename, &s9_too_large(&a.filename, max_audio_bytes))
+            })
             .collect();
         let content = truncate_utf16(&lines.join("\n"), crate::format::MESSAGE_LIMIT).to_owned();
         return TranscrirePlan::AllOversized { content };
@@ -327,7 +344,9 @@ pub fn transcrire_plan(interaction: &Interaction<'_>, max_audio_bytes: u64, now_
 
 /// `📬 Transcrire requested (interaction {iid}) for message {id}`.
 pub fn transcrire_log(interaction_id: &str, message_id: &str) -> String {
-    format!("\u{1F4EC} Transcrire requested (interaction {interaction_id}) for message {message_id}")
+    format!(
+        "\u{1F4EC} Transcrire requested (interaction {interaction_id}) for message {message_id}"
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -398,7 +417,9 @@ pub fn claim_response(resp: &ClaimResponse) -> String {
         (ClaimResult::Claimed, _) => DEFERRED_EPHEMERAL.to_owned(),
         (ClaimResult::Done, Some(link)) => ephemeral_response(&n2_already_done(link)),
         // A posted claim without a link cannot happen (the DO only answers `done` with one).
-        (ClaimResult::Done, None) | (ClaimResult::InProgress, _) => ephemeral_response(N3_IN_PROGRESS),
+        (ClaimResult::Done, None) | (ClaimResult::InProgress, _) => {
+            ephemeral_response(N3_IN_PROGRESS)
+        }
         (ClaimResult::Capped, _) => ephemeral_response(N8_DAILY_CAP),
     }
 }

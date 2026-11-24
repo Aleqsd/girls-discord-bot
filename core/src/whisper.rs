@@ -109,7 +109,9 @@ impl WaiErrorClass {
     pub fn miss(self) -> WaiMiss {
         match self {
             WaiErrorClass::Transient => WaiMiss::Transient,
-            WaiErrorClass::Quota | WaiErrorClass::PaidOnly | WaiErrorClass::Permanent => WaiMiss::Other,
+            WaiErrorClass::Quota | WaiErrorClass::PaidOnly | WaiErrorClass::Permanent => {
+                WaiMiss::Other
+            }
         }
     }
 }
@@ -196,7 +198,8 @@ impl WaiIsolateState {
 }
 
 /// `🧯 Workers AI daily neurons exhausted; using OpenAI until 00:00 UTC`.
-pub const QUOTA_LOG: &str = "\u{1F9EF} Workers AI daily neurons exhausted; using OpenAI until 00:00 UTC";
+pub const QUOTA_LOG: &str =
+    "\u{1F9EF} Workers AI daily neurons exhausted; using OpenAI until 00:00 UTC";
 
 /// `🔁 Workers AI transcription failed for {filename} ({class}); falling back to OpenAI`.
 pub fn wai_fallback_log(filename: &str, class: &str) -> String {
@@ -205,23 +208,31 @@ pub fn wai_fallback_log(filename: &str, class: &str) -> String {
 
 /// `🎙️ Transcribed {filename} via {provider} in {ms} ms ({seconds}s audio)`.
 pub fn transcribed_log(filename: &str, provider: &str, ms: i64, seconds: f64) -> String {
-    format!("\u{1F399}\u{FE0F} Transcribed {filename} via {provider} in {ms} ms ({seconds:.1}s audio)")
+    format!(
+        "\u{1F399}\u{FE0F} Transcribed {filename} via {provider} in {ms} ms ({seconds:.1}s audio)"
+    )
 }
 
-fn clamp_ms(secs: f64, lo: f64, hi: f64) -> u64 {
-    let s = if secs.is_finite() { secs.clamp(lo, hi) } else { hi };
-    (s * 1000.0) as u64
+/// `clamp(base + per_minute × est_minutes, lo, hi)` seconds, in ms; an unknown (non-finite) estimate
+/// gets the upper bound.
+fn scaled_timeout_ms(base: f64, per_minute: f64, est_minutes: f64, lo: f64, hi: f64) -> u64 {
+    let secs = if est_minutes.is_finite() {
+        (base + per_minute * est_minutes.max(0.0)).clamp(lo, hi)
+    } else {
+        hi
+    };
+    (secs * 1000.0) as u64
 }
 
 /// Whisper timeout: `clamp(30 s + 4 s × est_minutes, 30 s, 180 s)` (a timeout does not cancel the
 /// binding call, so it is generous).
 pub fn whisper_timeout_ms(est_minutes: f64) -> u64 {
-    clamp_ms(30.0 + 4.0 * est_minutes.max(0.0), 30.0, 180.0)
+    scaled_timeout_ms(30.0, 4.0, est_minutes, 30.0, 180.0)
 }
 
 /// OpenAI transcription timeout: `clamp(60 s + 3 s × est_minutes, 60 s, 480 s)`.
 pub fn openai_transcription_timeout_ms(est_minutes: f64) -> u64 {
-    clamp_ms(60.0 + 3.0 * est_minutes.max(0.0), 60.0, 480.0)
+    scaled_timeout_ms(60.0, 3.0, est_minutes, 60.0, 480.0)
 }
 
 /// Whisper cost of `audio_seconds`.
@@ -231,14 +242,16 @@ pub fn whisper_neurons(audio_seconds: f64) -> f64 {
 
 /// Gemma cost from token usage.
 pub fn gemma_neurons(input_tokens: u64, output_tokens: u64) -> f64 {
-    input_tokens as f64 * GEMMA_NEURONS_PER_M_INPUT / 1e6 + output_tokens as f64 * GEMMA_NEURONS_PER_M_OUTPUT / 1e6
+    input_tokens as f64 * GEMMA_NEURONS_PER_M_INPUT / 1e6
+        + output_tokens as f64 * GEMMA_NEURONS_PER_M_OUTPUT / 1e6
 }
 
 /// Gemma cost estimate when the response carries no usage: `75 + chars / 3.6` input tokens, 45
 /// output tokens (≈ `1.9 + 2.27 m` neurons for an `m`-minute message).
 pub fn gemma_neurons_estimate(transcript_chars: usize) -> f64 {
     let input = SUMMARY_PROMPT_TOKENS + transcript_chars as f64 / CHARS_PER_TOKEN;
-    input * GEMMA_NEURONS_PER_M_INPUT / 1e6 + SUMMARY_OUTPUT_TOKENS_ESTIMATE * GEMMA_NEURONS_PER_M_OUTPUT / 1e6
+    input * GEMMA_NEURONS_PER_M_INPUT / 1e6
+        + SUMMARY_OUTPUT_TOKENS_ESTIMATE * GEMMA_NEURONS_PER_M_OUTPUT / 1e6
 }
 
 /// Transcription provider for one attachment.
@@ -256,7 +269,11 @@ pub fn transcription_route(
     whisper_max_bytes: u64,
     now_ms: i64,
 ) -> TranscriptionRoute {
-    if wai_enabled && !state.whisper_disabled && !state.exhausted_today(now_ms) && size <= whisper_max_bytes {
+    if wai_enabled
+        && !state.whisper_disabled
+        && !state.exhausted_today(now_ms)
+        && size <= whisper_max_bytes
+    {
         TranscriptionRoute::WorkersAi
     } else {
         TranscriptionRoute::OpenAi

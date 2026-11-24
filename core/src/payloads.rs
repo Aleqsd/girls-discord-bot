@@ -139,7 +139,8 @@ struct Alert<'a> {
 
 /// Alert webhook body (F8).
 pub fn alert(reason: &str, since_iso: &str) -> String {
-    let content = format!("\u{1F6D1} girls-discord-bot: gateway unhealthy ({reason}) since {since_iso}");
+    let content =
+        format!("\u{1F6D1} girls-discord-bot: gateway unhealthy ({reason}) since {since_iso}");
     serde_json::to_string(&Alert {
         content: &content,
         allowed_mentions: NoPings { parse: [] },

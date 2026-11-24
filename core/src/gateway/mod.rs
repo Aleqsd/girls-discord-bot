@@ -125,3 +125,8 @@ pub fn usage_purge_before(now_ms: i64) -> String {
 pub fn purged_log(n: u64) -> String {
     format!("\u{1F9F9} Purged {n} old claims")
 }
+
+/// `🔔 Interaction received over the gateway: the interactions endpoint URL is not set` (WARN,
+/// at most hourly, live mode only).
+pub const INTERACTION_OVER_GATEWAY_LOG: &str =
+    "\u{1F514} Interaction received over the gateway: the interactions endpoint URL is not set";

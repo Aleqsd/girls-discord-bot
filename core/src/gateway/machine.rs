@@ -21,15 +21,27 @@ pub enum Phase {
     /// Admin stop (or never started).
     Disabled,
     /// No socket; connect at `reconnect_at`.
-    Disconnected { reconnect_at: i64 },
+    Disconnected {
+        reconnect_at: i64,
+    },
     /// `WebSocket::connect` in flight (the deadline covers a lost result).
-    Connecting { deadline: i64 },
-    AwaitingHello { deadline: i64 },
-    Identifying { deadline: i64 },
-    Resuming { deadline: i64 },
+    Connecting {
+        deadline: i64,
+    },
+    AwaitingHello {
+        deadline: i64,
+    },
+    Identifying {
+        deadline: i64,
+    },
+    Resuming {
+        deadline: i64,
+    },
     Ready,
     /// Fatal close: no reconnect until `/admin/gateway/start`.
-    Fatal { code: u16 },
+    Fatal {
+        code: u16,
+    },
 }
 
 impl Phase {
@@ -127,15 +139,24 @@ pub enum GwEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GwAction {
     /// Open a socket to `url` (raced against 10 s), then feed `Connected` / `ConnectFailed`.
-    Connect { url: String },
+    Connect {
+        url: String,
+    },
     /// Send the IDENTIFY payload ([`identify_payload`]).
     SendIdentify,
     /// Send the RESUME payload ([`resume_payload`]).
-    SendResume { session_id: String, seq: u64 },
+    SendResume {
+        session_id: String,
+        seq: u64,
+    },
     /// Send `{"op":1,"d":seq}`.
-    SendHeartbeat { seq: Option<u64> },
+    SendHeartbeat {
+        seq: Option<u64>,
+    },
     /// Close the socket with `code`; later events of that socket must be ignored.
-    Close { code: u16 },
+    Close {
+        code: u16,
+    },
     /// Persist `session_id`, `resume_gateway_url`, `seq`, `bot_user_*`, `last_ready_at`.
     PersistSession,
     /// Persist a cleared session (`session_id`, `resume_gateway_url`, `seq` NULL).
@@ -149,7 +170,9 @@ pub enum GwAction {
     /// Persist `enabled` (and clear `fatal_close_code` on start).
     PersistEnabled,
     /// Persist `fatal_close_code`.
-    SetFatal { code: u16 },
+    SetFatal {
+        code: u16,
+    },
     Log(LogLine),
 }
 
@@ -202,6 +225,9 @@ pub struct IdentifyBucket {
     pub last_identify_at: i64,
 }
 
+/// Float tolerance on the token count (refills are fractional).
+const TOKEN_EPSILON: f64 = 1e-6;
+
 impl Default for IdentifyBucket {
     fn default() -> Self {
         Self {
@@ -224,14 +250,19 @@ impl IdentifyBucket {
         }
     }
 
+    /// A whole token is there (with a tolerance for float rounding of the refill).
+    fn has_token(&self) -> bool {
+        self.tokens >= 1.0 - TOKEN_EPSILON
+    }
+
     /// A token is available and the spacing is respected (call `refill` first).
     pub fn available(&self, now_ms: i64) -> bool {
-        self.tokens >= 1.0 && now_ms.saturating_sub(self.last_identify_at) >= IDENTIFY_SPACING_MS
+        self.has_token() && now_ms.saturating_sub(self.last_identify_at) >= IDENTIFY_SPACING_MS
     }
 
     /// Earliest time an IDENTIFY is allowed (call `refill` first).
     pub fn next_available_at(&self, now_ms: i64) -> i64 {
-        let token_at = if self.tokens >= 1.0 {
+        let token_at = if self.has_token() {
             now_ms
         } else {
             now_ms + ((1.0 - self.tokens) * IDENTIFY_REFILL_MS).ceil() as i64
@@ -341,10 +372,13 @@ impl Machine {
     /// Builds the machine from the persisted row (constructor of the DO): phase
     /// `Disconnected { reconnect_at: now }` when enabled, `Fatal` after a fatal close, else `Disabled`.
     pub fn new(cfg: MachineConfig, p: Persisted, now_ms: i64) -> Self {
-        let session = p.session_id.filter(|s| !s.is_empty()).map(|session_id| Session {
-            session_id,
-            resume_url: p.resume_gateway_url.filter(|u| !u.is_empty()),
-        });
+        let session = p
+            .session_id
+            .filter(|s| !s.is_empty())
+            .map(|session_id| Session {
+                session_id,
+                resume_url: p.resume_gateway_url.filter(|u| !u.is_empty()),
+            });
         let phase = if let Some(code) = p.fatal_close_code {
             Phase::Fatal { code }
         } else if p.enabled {
@@ -546,7 +580,9 @@ impl Machine {
                 resume_url,
                 user_id,
                 user_name,
-            } => self.on_ready(s, session_id, resume_url, user_id, user_name, now_ms, &mut out),
+            } => self.on_ready(
+                s, session_id, resume_url, user_id, user_name, now_ms, &mut out,
+            ),
             GwEvent::Resumed { s } => {
                 if self.phase.has_socket() {
                     self.update_seq(s);
@@ -557,7 +593,9 @@ impl Machine {
                     self.seq_persisted_at = now_ms;
                     out.push(GwAction::PersistAttempts);
                     out.push(GwAction::PersistSeq);
-                    out.push(GwAction::Log(LogLine::info("\u{1F501} Resumed gateway session")));
+                    out.push(GwAction::Log(LogLine::info(
+                        "\u{1F501} Resumed gateway session",
+                    )));
                 }
             }
             GwEvent::HeartbeatAck => {
@@ -594,12 +632,15 @@ impl Machine {
                         out.push(GwAction::Close {
                             code: RESUMABLE_CLOSE_CODE,
                         });
-                        let wait = (1000 + jitter_ms(rand01, 4000.0)).max(backoff_ms(self.attempts, rand01));
+                        let wait = (1000 + jitter_ms(rand01, 4000.0))
+                            .max(backoff_ms(self.attempts, rand01));
                         self.disconnect_at(now_ms + wait);
                     }
                 }
             }
-            GwEvent::Closed { code, reason } => self.on_closed(code, &reason, now_ms, rand01, &mut out),
+            GwEvent::Closed { code, reason } => {
+                self.on_closed(code, &reason, now_ms, rand01, &mut out)
+            }
             GwEvent::Start => {
                 self.enabled = true;
                 self.fatal = None;
@@ -657,7 +698,13 @@ impl Machine {
 
     fn connect_url(&self) -> String {
         match (&self.session, self.has_resumable_session()) {
-            (Some(Session { resume_url: Some(url), .. }), true) => normalize_resume_url(url),
+            (
+                Some(Session {
+                    resume_url: Some(url),
+                    ..
+                }),
+                true,
+            ) => normalize_resume_url(url),
             _ => self.cfg.gateway_url.clone(),
         }
     }
@@ -766,7 +813,8 @@ impl Machine {
         let interval_ms = interval_ms.max(1);
         self.interval_ms = Some(interval_ms);
         let interval = i64::try_from(interval_ms).unwrap_or(i64::MAX / 4);
-        self.next_heartbeat_at = Some(now_ms + jitter_ms(rand01, interval as f64).min(interval - 1).max(0));
+        self.next_heartbeat_at =
+            Some(now_ms + jitter_ms(rand01, interval as f64).min(interval - 1).max(0));
         self.awaiting_ack = false;
         if self.has_resumable_session() {
             if let (Some(session), Some(seq)) = (&self.session, self.seq) {
@@ -876,14 +924,23 @@ impl Machine {
     }
 
     fn maybe_persist_seq(&mut self, now_ms: i64, out: &mut Vec<GwAction>) {
-        if self.seq != self.seq_persisted && now_ms.saturating_sub(self.seq_persisted_at) >= SEQ_PERSIST_MS {
+        if self.seq != self.seq_persisted
+            && now_ms.saturating_sub(self.seq_persisted_at) >= SEQ_PERSIST_MS
+        {
             self.seq_persisted = self.seq;
             self.seq_persisted_at = now_ms;
             out.push(GwAction::PersistSeq);
         }
     }
 
-    fn on_closed(&mut self, code: Option<u16>, reason: &str, now_ms: i64, rand01: f64, out: &mut Vec<GwAction>) {
+    fn on_closed(
+        &mut self,
+        code: Option<u16>,
+        reason: &str,
+        now_ms: i64,
+        rand01: f64,
+        out: &mut Vec<GwAction>,
+    ) {
         if !self.phase.has_socket() {
             return;
         }
@@ -915,7 +972,11 @@ impl Machine {
 
 /// `resume_gateway_url` without a trailing slash or query, plus `/?v=10&encoding=json`.
 pub fn normalize_resume_url(url: &str) -> String {
-    let base = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/');
+    let base = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/');
     format!("{base}/?v=10&encoding=json")
 }
 

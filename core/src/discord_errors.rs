@@ -22,7 +22,8 @@ impl RateLimitHeaders {
         Self {
             remaining: get("x-ratelimit-remaining").and_then(|v| v.trim().parse::<u32>().ok()),
             reset_after_s: num("x-ratelimit-reset-after"),
-            global: get("x-ratelimit-global").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
+            global: get("x-ratelimit-global")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
             scope: get("x-ratelimit-scope"),
             retry_after_s: num("retry-after"),
         }

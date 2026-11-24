@@ -294,7 +294,10 @@ fn guess_path(name: &str) -> &str {
     };
     let scheme = name.get(..colon).unwrap_or("");
     let valid_scheme = scheme.len() > 1
-        && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
         && scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));

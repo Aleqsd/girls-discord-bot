@@ -3,7 +3,9 @@
 
 use crate::jobs::MAX_TRIES;
 use crate::nonce::{error_nonce, transcript_nonce};
-use crate::strings::{s5_transcription_error, s9_too_large, S10_REQUEST_FAILED, S11_NO_TEXT, S6_GENERIC_ERROR};
+use crate::strings::{
+    s5_transcription_error, s9_too_large, S10_REQUEST_FAILED, S11_NO_TEXT, S6_GENERIC_ERROR,
+};
 
 /// Retry through a new message, or terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +40,9 @@ impl UserText {
             UserText::S5(S5Reason::TooLarge) => {
                 s5_transcription_error(filename, &s9_too_large(filename, max_audio_bytes))
             }
-            UserText::S5(S5Reason::RequestFailed) => s5_transcription_error(filename, S10_REQUEST_FAILED),
+            UserText::S5(S5Reason::RequestFailed) => {
+                s5_transcription_error(filename, S10_REQUEST_FAILED)
+            }
             UserText::S5(S5Reason::NoText) => s5_transcription_error(filename, S11_NO_TEXT),
         }
     }
@@ -95,7 +99,9 @@ pub fn classify_failure(f: WorkFailure) -> (FailureClass, UserText) {
         WorkFailure::OpenAiUnavailable(WaiMiss::Transient) => {
             (Transient, UserText::S5(S5Reason::RequestFailed))
         }
-        WorkFailure::OpenAiUnavailable(WaiMiss::Empty) => (Terminal, UserText::S5(S5Reason::NoText)),
+        WorkFailure::OpenAiUnavailable(WaiMiss::Empty) => {
+            (Terminal, UserText::S5(S5Reason::NoText))
+        }
         WorkFailure::OpenAiUnavailable(WaiMiss::Other) => {
             (Terminal, UserText::S5(S5Reason::RequestFailed))
         }
@@ -217,7 +223,10 @@ pub fn crashed_log(message_id: &str, attempts: u32) -> String {
 /// Result of the first `POST /channels/{id}/typing`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypingResult {
-    Status { status: u16, code: Option<u64> },
+    Status {
+        status: u16,
+        code: Option<u64>,
+    },
     /// Network error or 5 s timeout.
     Failed,
 }
@@ -243,7 +252,9 @@ pub fn classify_typing(result: TypingResult) -> TypingAction {
             TypingAction::Forbidden { status, code }
         }
         // 429, 5xx, other statuses, network errors and timeouts are ignored (B15).
-        TypingResult::Status { .. } | TypingResult::Failed => TypingAction::Proceed { refresh: true },
+        TypingResult::Status { .. } | TypingResult::Failed => {
+            TypingAction::Proceed { refresh: true }
+        }
     }
 }
 
@@ -366,7 +377,8 @@ pub fn classify_post(resp: &PostResponse, budget: &PostBudget) -> PostStep {
         return match (resp.json, resp.retry_after_s) {
             (true, Some(ra)) => {
                 let wait_ms = (ra.max(0.0) * 1000.0).ceil() as i64;
-                let fits = budget.now_ms.saturating_add(wait_ms).saturating_add(1_000) < budget.deadline_ms;
+                let fits = budget.now_ms.saturating_add(wait_ms).saturating_add(1_000)
+                    < budget.deadline_ms;
                 if ra <= MAX_INLINE_RETRY_AFTER_S && budget.waits_used < MAX_INLINE_WAITS && fits {
                     PostStep::WaitAndResend {
                         wait_ms: wait_ms.max(0) as u64,
@@ -402,7 +414,10 @@ pub fn classify_post(resp: &PostResponse, budget: &PostBudget) -> PostStep {
 }
 
 fn transient_post(budget: &PostBudget) -> PostStep {
-    let fits = budget.now_ms.saturating_add(TRANSIENT_RETRY_WAIT_MS as i64 + 1_000) < budget.deadline_ms;
+    let fits = budget
+        .now_ms
+        .saturating_add(TRANSIENT_RETRY_WAIT_MS as i64 + 1_000)
+        < budget.deadline_ms;
     if !budget.retry_used && fits {
         PostStep::RetryAfter {
             wait_ms: TRANSIENT_RETRY_WAIT_MS,
@@ -441,7 +456,13 @@ pub struct PostRun {
 }
 
 impl PostRun {
-    pub fn new(message_id: &str, index: u32, nonce_kind: NonceKind, chunks: Vec<String>, first_k: u32) -> Self {
+    pub fn new(
+        message_id: &str,
+        index: u32,
+        nonce_kind: NonceKind,
+        chunks: Vec<String>,
+        first_k: u32,
+    ) -> Self {
         Self {
             message_id: message_id.to_owned(),
             index,
@@ -494,7 +515,11 @@ impl PostRun {
 
     /// The unsent chunks and the absolute index of the first one (for a post-only continuation).
     pub fn remaining(&self) -> (Vec<String>, u32) {
-        let rest = self.chunks.get(self.sent..).map(<[String]>::to_vec).unwrap_or_default();
+        let rest = self
+            .chunks
+            .get(self.sent..)
+            .map(<[String]>::to_vec)
+            .unwrap_or_default();
         (rest, self.first_k.saturating_add(self.sent as u32))
     }
 }
@@ -549,4 +574,95 @@ pub fn menu_target(original_used: bool) -> MenuTarget {
 /// A public first chunk failing with these codes switches the attachment to private delivery.
 pub fn switches_to_private(code: Option<u64>) -> bool {
     matches!(code, Some(50001 | 50013 | 160002))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Consumer log lines (design §9.5). Never pass transcripts, summaries, tokens or signed URLs.
+// ---------------------------------------------------------------------------------------------
+
+/// `🛑 Discord token rejected` (ERROR).
+pub const TOKEN_REJECTED_LOG: &str = "\u{1F6D1} Discord token rejected";
+
+/// `⚠️ Claim store unavailable; enqueued without claim` (WARN, `/interactions`).
+pub const CLAIM_STORE_UNAVAILABLE_LOG: &str =
+    "\u{26A0}\u{FE0F} Claim store unavailable; enqueued without claim";
+
+/// `📤 Posting transcript for message {id} attachment {filename}` (INFO, `bot.py:164`).
+pub fn posting_log(message_id: &str, filename: &str) -> String {
+    format!("\u{1F4E4} Posting transcript for message {message_id} attachment {filename}")
+}
+
+/// `⚠️ Transcription error for {filename}: {reason}` (WARN, `bot.py:132`).
+pub fn transcription_error_log(filename: &str, reason: &str) -> String {
+    format!("\u{26A0}\u{FE0F} Transcription error for {filename}: {reason}")
+}
+
+/// `💥 Unexpected error while processing {filename}: {error}` (ERROR, `bot.py:140`).
+pub fn unexpected_error_log(filename: &str, error: &str) -> String {
+    format!("\u{1F4A5} Unexpected error while processing {filename}: {error}")
+}
+
+/// `📝 Summary error for message {id}: {reason}` (WARN, `bot.py:155`).
+pub fn summary_error_log(message_id: &str, reason: &str) -> String {
+    format!("\u{1F4DD} Summary error for message {message_id}: {reason}")
+}
+
+/// `🧱 Channel {id} forbids replies ({status}/{code}); skipping it for 1 h` (WARN).
+pub fn forbidden_channel_log(channel_id: &str, status: u16, code: Option<u64>) -> String {
+    let code = code.map_or_else(|| "-".to_owned(), |c| c.to_string());
+    format!("\u{1F9F1} Channel {channel_id} forbids replies ({status}/{code}); skipping it for 1 h")
+}
+
+/// `🧪 {filename} is not audio (signature check); skipped AI` (INFO).
+pub fn not_audio_log(filename: &str) -> String {
+    format!("\u{1F9EA} {filename} is not audio (signature check); skipped AI")
+}
+
+/// `🛑 Attachment host {host} not allowed` (ERROR).
+pub fn host_not_allowed_log(host: &str) -> String {
+    format!("\u{1F6D1} Attachment host {host} not allowed")
+}
+
+/// `🚦 OPENAI_DAILY_AUDIO_MINUTES_CAP reached; OpenAI fallback unavailable` (WARN, hourly).
+pub fn openai_cap_log() -> String {
+    "\u{1F6A6} OPENAI_DAILY_AUDIO_MINUTES_CAP reached; OpenAI fallback unavailable".to_owned()
+}
+
+/// `🩺 Health reply for message {id}` (INFO).
+pub fn health_reply_log(message_id: &str) -> String {
+    format!("\u{1FA7A} Health reply for message {message_id}")
+}
+
+/// `🪦 Outbox row for message {id} dropped` (ERROR, DO flush).
+pub fn outbox_dropped_log(message_id: &str) -> String {
+    format!("\u{1FAA6} Outbox row for message {message_id} dropped")
+}
+
+/// Summary state for the shadow log line.
+pub fn summary_state_name(summary: &crate::format::SummaryState) -> &'static str {
+    match summary {
+        crate::format::SummaryState::NotRequested => "not requested",
+        crate::format::SummaryState::Ok(_) => "ok",
+        crate::format::SummaryState::Failed => "failed",
+    }
+}
+
+/// `👻 Shadow job {id}: {provider} {ms} ms, {secs}s audio, {chars} chars, summary {state}` (INFO).
+pub fn shadow_job_log(
+    message_id: &str,
+    provider: &str,
+    ms: i64,
+    audio_secs: f64,
+    chars: usize,
+    summary: &crate::format::SummaryState,
+) -> String {
+    format!(
+        "\u{1F47B} Shadow job {message_id}: {provider} {ms} ms, {audio_secs:.1}s audio, {chars} chars, summary {}",
+        summary_state_name(summary)
+    )
+}
+
+/// `👻 Shadow mode: skipped {what}` (DEBUG): a Discord write that shadow mode turned into a no-op.
+pub fn shadow_noop_log(what: &str) -> String {
+    format!("\u{1F47B} Shadow mode: skipped {what}")
 }

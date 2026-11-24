@@ -1,9 +1,40 @@
-//! Health surfaces: the static `/healthz` answer (aiohttp parity, spec §12.3), the gateway health
-//! predicate (§3.6) and the cron alert decision (F8).
+//! Health surfaces: the static `/healthz` answer (aiohttp parity, spec §12.3), admin bearer
+//! authentication, the gateway health predicate (§3.6) and the cron alert decision (F8).
 
 use serde::{Deserialize, Serialize};
 
 use crate::caps::iso_utc;
+
+/// Outcome of the `/admin/*` bearer check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminAuth {
+    /// `ADMIN_TOKEN` unset or empty: every admin route answers 404.
+    Disabled,
+    /// Missing or wrong bearer token: 401.
+    Unauthorized,
+    Authorized,
+}
+
+/// Compares two byte strings in time independent of where they differ (the length is not secret).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// `Authorization: Bearer <ADMIN_TOKEN>`, compared in constant time.
+pub fn admin_auth(authorization: Option<&str>, admin_token: Option<&str>) -> AdminAuth {
+    let Some(secret) = admin_token.filter(|s| !s.is_empty()) else {
+        return AdminAuth::Disabled;
+    };
+    match authorization.and_then(|h| h.strip_prefix("Bearer ")) {
+        Some(given) if constant_time_eq(given.as_bytes(), secret.as_bytes()) => {
+            AdminAuth::Authorized
+        }
+        _ => AdminAuth::Unauthorized,
+    }
+}
 
 /// A fixed HTTP answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +107,9 @@ pub fn gateway_healthy(
     let (Some(ack), Some(interval)) = (last_ack_at, heartbeat_interval_ms) else {
         return false;
     };
-    let max_age = i64::try_from(interval).unwrap_or(i64::MAX / 4).saturating_mul(2);
+    let max_age = i64::try_from(interval)
+        .unwrap_or(i64::MAX / 4)
+        .saturating_mul(2);
     enabled && phase_ready && now_ms.saturating_sub(ack) < max_age
 }
 
@@ -141,7 +174,10 @@ pub fn decide_kick(prev: &AlertState, input: &KickInput) -> KickDecision {
     } else if !input.healthy {
         state.unhealthy_kicks = state.unhealthy_kicks.saturating_add(1);
         let reason = format!("phase {}", input.phase);
-        (state.unhealthy_kicks >= UNHEALTHY_KICKS_FOR_ALERT, Some(reason))
+        (
+            state.unhealthy_kicks >= UNHEALTHY_KICKS_FOR_ALERT,
+            Some(reason),
+        )
     } else {
         state.unhealthy_kicks = 0;
         state.unhealthy_since = None;

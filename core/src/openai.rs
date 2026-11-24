@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::UploadMode;
 use crate::gateway::model::{cow_or_empty, lenient_vec, opt_cow};
 use crate::strings::SUMMARY_PROMPT;
 use crate::text::py_strip;
@@ -16,6 +17,55 @@ pub const MODELS_PATH: &str = "/models";
 pub const MAX_RETRY_AFTER_MS: u64 = 5_000;
 /// Buffered-upload fallback limit when the CDN length does not match.
 pub const BUFFERED_UPLOAD_MAX_BYTES: u64 = 8 * 1_048_576;
+
+/// How the audio reaches `/audio/transcriptions` (W9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadPlan {
+    /// The base64-mode `ArrayBuffer` already exists: FormData + Blob from it.
+    FromBuffer,
+    /// Pipe a fresh CDN body into a `FixedLengthStream` multipart body of this file length.
+    Stream { file_len: u64 },
+    /// Download into memory, then FormData + Blob (contingency mode, or a small file whose CDN
+    /// length did not match `att.size`).
+    Buffered,
+    /// `Content-Length` above `MAX_AUDIO_BYTES`: S5 + S9.
+    TooLarge,
+    /// Length mismatch on a file above 8 MB: transient failure.
+    LengthMismatch,
+}
+
+/// W9 upload decision. `content_length` is the CDN response's `Content-Length` (the streamed path's
+/// length must equal `att.size`; a mismatch or a missing length falls back to the buffered upload
+/// only when the file is at most 8 MB).
+pub fn upload_plan(
+    have_buffer: bool,
+    mode: UploadMode,
+    content_length: Option<u64>,
+    att_size: u64,
+    max_audio_bytes: u64,
+) -> UploadPlan {
+    if have_buffer {
+        return UploadPlan::FromBuffer;
+    }
+    if content_length.is_some_and(|len| len > max_audio_bytes) {
+        return UploadPlan::TooLarge;
+    }
+    match mode {
+        UploadMode::Buffered => UploadPlan::Buffered,
+        UploadMode::Stream if content_length == Some(att_size) => {
+            UploadPlan::Stream { file_len: att_size }
+        }
+        UploadMode::Stream => {
+            let small = att_size <= BUFFERED_UPLOAD_MAX_BYTES
+                && content_length.is_none_or(|len| len <= BUFFERED_UPLOAD_MAX_BYTES);
+            if small {
+                UploadPlan::Buffered
+            } else {
+                UploadPlan::LengthMismatch
+            }
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct InputMessage<'a> {
@@ -149,7 +199,12 @@ pub fn multipart_prefix(
     let mut out = String::with_capacity(256 + filename.len());
     field(&mut out, boundary, "model", model);
     if let Some(locale) = locale {
-        field(&mut out, boundary, transcription_language_field(model), locale);
+        field(
+            &mut out,
+            boundary,
+            transcription_language_field(model),
+            locale,
+        );
     }
     out.push_str("--");
     out.push_str(boundary);
@@ -171,9 +226,9 @@ pub fn multipart_content_type(boundary: &str) -> String {
     format!("multipart/form-data; boundary={boundary}")
 }
 
-/// Boundary from 128 random bits supplied by the glue (hex, 40 characters).
+/// Boundary from 128 random bits supplied by the glue (`----girls` + 32 hex characters).
 pub fn multipart_boundary(random: u128) -> String {
-    format!("girls-{random:032x}--")
+    format!("----girls{random:032x}")
 }
 
 /// Exact body length of a streamed upload (`FixedLengthStream` length).

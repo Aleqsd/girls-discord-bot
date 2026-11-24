@@ -349,7 +349,14 @@ pub fn render_chunks(transcript: &str, summary: &SummaryState, spoiler: bool) ->
 pub fn sanitize_summary(raw: &str) -> Option<String> {
     let collapsed = collapse_ws(raw);
     let mut s = collapsed.as_str();
-    for echo in ["Résumé :", "Résumé:", "résumé :", "résumé:", "RÉSUMÉ :", "RÉSUMÉ:"] {
+    for echo in [
+        "Résumé :",
+        "Résumé:",
+        "résumé :",
+        "résumé:",
+        "RÉSUMÉ :",
+        "RÉSUMÉ:",
+    ] {
         if let Some(rest) = s.strip_prefix(echo) {
             s = py_lstrip(rest);
             break;

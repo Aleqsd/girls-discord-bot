@@ -38,10 +38,12 @@ pub fn has_nonempty_attachments(d: &[u8]) -> bool {
 pub fn has_health_trigger(d: &[u8]) -> bool {
     memchr::memchr_iter(b'!', d).any(|pos| {
         let rest = d.get(pos + 1..).unwrap_or_default();
-        [b"health".as_slice(), b"ping".as_slice()].iter().any(|word| {
-            rest.get(..word.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(word))
-        })
+        [b"health".as_slice(), b"ping".as_slice()]
+            .iter()
+            .any(|word| {
+                rest.get(..word.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(word))
+            })
     })
 }
 

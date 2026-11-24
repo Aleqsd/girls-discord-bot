@@ -275,7 +275,11 @@ pub struct ProgressDecision {
     pub write: ProgressWrite,
 }
 
-fn progress(result: ProgressResult, link: Option<String>, write: ProgressWrite) -> ProgressDecision {
+fn progress(
+    result: ProgressResult,
+    link: Option<String>,
+    write: ProgressWrite,
+) -> ProgressDecision {
     ProgressDecision {
         response: ProgressResponse { result, link },
         write,
@@ -308,7 +312,9 @@ pub fn decide_progress(
             MenuClaim::Done { link } => {
                 progress(ProgressResult::Done, Some(link), ProgressWrite::None)
             }
-            MenuClaim::InProgress => progress(ProgressResult::Superseded, None, ProgressWrite::None),
+            MenuClaim::InProgress => {
+                progress(ProgressResult::Superseded, None, ProgressWrite::None)
+            }
             MenuClaim::Capped => progress(ProgressResult::Capped, None, ProgressWrite::None),
         },
         Some(_) => progress(ProgressResult::Superseded, None, ProgressWrite::None),
@@ -370,7 +376,11 @@ pub struct CompleteEffect {
 }
 
 /// Lease compare-and-set of §6.3 (an upsert when no row exists).
-pub fn apply_complete(existing: Option<&ClaimRow>, req: &CompleteRequest, now_ms: i64) -> CompleteEffect {
+pub fn apply_complete(
+    existing: Option<&ClaimRow>,
+    req: &CompleteRequest,
+    now_ms: i64,
+) -> CompleteEffect {
     let base = match existing {
         Some(row) if row.lease != req.lease => {
             // Stale job: its spend is real, nothing else changes.

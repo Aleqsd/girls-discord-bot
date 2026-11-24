@@ -87,7 +87,10 @@ pub fn parse_max_audio_bytes(raw: Option<&str>) -> (u64, Option<ConfigIssue>) {
             Ok(v) => (v, None),
             Err(_) => (
                 DEFAULT_MAX_AUDIO_BYTES,
-                Some(ConfigIssue::new("MAX_AUDIO_BYTES", "MAX_AUDIO_BYTES is too large; using 26214400.")),
+                Some(ConfigIssue::new(
+                    "MAX_AUDIO_BYTES",
+                    "MAX_AUDIO_BYTES is too large; using 26214400.",
+                )),
             ),
         },
         Some(_) => (
@@ -184,7 +187,10 @@ fn parse_u32(var: &'static str, raw: Option<&str>, default: u32) -> (u32, Option
         Ok(v) => (v, issue),
         Err(_) => (
             default,
-            Some(ConfigIssue::new(var, format!("{var} is too large; using {default}."))),
+            Some(ConfigIssue::new(
+                var,
+                format!("{var} is too large; using {default}."),
+            )),
         ),
     }
 }
@@ -197,7 +203,10 @@ fn parse_f64(var: &'static str, raw: Option<&str>, default: f64) -> (f64, Option
         Ok(v) if v.is_finite() && v >= 0.0 => (v, None),
         _ => (
             default,
-            Some(ConfigIssue::new(var, format!("{var} must be a non-negative number; using {default}."))),
+            Some(ConfigIssue::new(
+                var,
+                format!("{var} must be a non-negative number; using {default}."),
+            )),
         ),
     }
 }
@@ -243,7 +252,10 @@ pub fn gateway_url_allowed(url: &str) -> bool {
 
 /// `GATEWAY_URL` (and READY's `resume_gateway_url`): without dev overrides, anything that is not
 /// `wss://*.discord.gg` is ignored with an issue and the default is used.
-pub fn resolve_gateway_url(raw: Option<&str>, dev_overrides: bool) -> (String, Option<ConfigIssue>) {
+pub fn resolve_gateway_url(
+    raw: Option<&str>,
+    dev_overrides: bool,
+) -> (String, Option<ConfigIssue>) {
     let Some(s) = non_empty(raw).map(str::trim) else {
         return (DEFAULT_GATEWAY_URL.to_owned(), None);
     };
@@ -284,7 +296,9 @@ pub fn resolve_api_base(
             default.to_owned(),
             Some(ConfigIssue::new(
                 var,
-                format!("{var} override ignored (DEV_ALLOW_OVERRIDES is not true); using the default."),
+                format!(
+                    "{var} override ignored (DEV_ALLOW_OVERRIDES is not true); using the default."
+                ),
             )),
         )
     }
@@ -301,6 +315,15 @@ pub fn alert_webhook_allowed(url: &str) -> bool {
 /// True for a 64-character hex Ed25519 public key.
 pub fn public_key_valid(key: &str) -> bool {
     key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Application flags `GATEWAY_MESSAGE_CONTENT` (1 << 18) and `GATEWAY_MESSAGE_CONTENT_LIMITED` (1 << 19).
+pub const APP_FLAG_MESSAGE_CONTENT: u64 = 1 << 18;
+pub const APP_FLAG_MESSAGE_CONTENT_LIMITED: u64 = 1 << 19;
+
+/// `GET /admin/discord/app`: is the MESSAGE_CONTENT intent enabled for the application?
+pub fn message_content_intent(app_flags: u64) -> bool {
+    app_flags & (APP_FLAG_MESSAGE_CONTENT | APP_FLAG_MESSAGE_CONTENT_LIMITED) != 0
 }
 
 /// Typed Worker configuration (vars only; secrets are read by the glue).
@@ -344,8 +367,11 @@ impl Config {
         note(i);
         let (locale, i) = parse_locale(var("DEFAULT_VOICE_LOCALE").as_deref());
         note(i);
-        let (whisper_max_bytes, i) =
-            parse_u64("WHISPER_MAX_BYTES", var("WHISPER_MAX_BYTES").as_deref(), DEFAULT_WHISPER_MAX_BYTES);
+        let (whisper_max_bytes, i) = parse_u64(
+            "WHISPER_MAX_BYTES",
+            var("WHISPER_MAX_BYTES").as_deref(),
+            DEFAULT_WHISPER_MAX_BYTES,
+        );
         note(i);
         let (cutoff, i) = parse_f64(
             "WAI_SUMMARY_NEURON_CUTOFF",
@@ -354,7 +380,11 @@ impl Config {
         );
         note(i);
         let defaults = CapConfig::default();
-        let (daily_jobs, i) = parse_u32("DAILY_JOBS_CAP", var("DAILY_JOBS_CAP").as_deref(), defaults.daily_jobs);
+        let (daily_jobs, i) = parse_u32(
+            "DAILY_JOBS_CAP",
+            var("DAILY_JOBS_CAP").as_deref(),
+            defaults.daily_jobs,
+        );
         note(i);
         let (author_daily_jobs, i) = parse_u32(
             "AUTHOR_DAILY_JOBS_CAP",
@@ -362,10 +392,17 @@ impl Config {
             defaults.author_daily_jobs,
         );
         note(i);
-        let (menu_daily, i) = parse_u32("MENU_DAILY_CAP", var("MENU_DAILY_CAP").as_deref(), defaults.menu_daily);
+        let (menu_daily, i) = parse_u32(
+            "MENU_DAILY_CAP",
+            var("MENU_DAILY_CAP").as_deref(),
+            defaults.menu_daily,
+        );
         note(i);
-        let (health_daily, i) =
-            parse_u32("HEALTH_DAILY_CAP", var("HEALTH_DAILY_CAP").as_deref(), defaults.health_daily);
+        let (health_daily, i) = parse_u32(
+            "HEALTH_DAILY_CAP",
+            var("HEALTH_DAILY_CAP").as_deref(),
+            defaults.health_daily,
+        );
         note(i);
         let (openai_minutes, i) = parse_u32(
             "OPENAI_DAILY_AUDIO_MINUTES_CAP",
@@ -411,14 +448,20 @@ impl Config {
             dev,
         );
         note(i);
-        let application_id = var("DISCORD_APPLICATION_ID").unwrap_or_default().trim().to_owned();
+        let application_id = var("DISCORD_APPLICATION_ID")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
         if application_id.is_empty() || !application_id.bytes().all(|b| b.is_ascii_digit()) {
             note(Some(ConfigIssue::new(
                 "DISCORD_APPLICATION_ID",
                 "DISCORD_APPLICATION_ID must be the numeric application ID.",
             )));
         }
-        let public_key = var("DISCORD_PUBLIC_KEY").unwrap_or_default().trim().to_owned();
+        let public_key = var("DISCORD_PUBLIC_KEY")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
         if !public_key_valid(&public_key) {
             note(Some(ConfigIssue::new(
                 "DISCORD_PUBLIC_KEY",
