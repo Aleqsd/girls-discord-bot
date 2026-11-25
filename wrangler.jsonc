@@ -13,8 +13,8 @@
   "workers_dev": true,
   "observability": { "enabled": true, "head_sampling_rate": 1 },
   "vars": {
-    "DISCORD_APPLICATION_ID": "<Developer Portal > General Information > Application ID>",
-    "DISCORD_PUBLIC_KEY": "<Developer Portal > General Information > Public Key, 64 hex chars>",
+    "DISCORD_APPLICATION_ID": "1427212096763985975",
+    "DISCORD_PUBLIC_KEY": "64454ba014637f56bb9a9407cbd0cc8940eff11f3987e3dd581b5a71d23c9184",
     "GATEWAY_ENABLED": "true",
     "LOG_LEVEL": "INFO",
     "DEFAULT_VOICE_LOCALE": "",

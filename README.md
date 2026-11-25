@@ -195,7 +195,8 @@ curl "http://127.0.0.1:8722/control?cmd=voice"                   # a voice MESSA
 Deploys are local (`make deploy`, i.e. `wrangler deploy`); CI only builds and dry-runs. Order matters:
 
 0. **Measure** the current volume on the VPS:
-   `ssh ovh "sudo grep 'Posting transcript' /root/girls-discord-bot/logs/bot.log | cut -c1-10 | sort | uniq -c | tail -14"`.
+   `ssh ovh "grep 'Posting transcript' /home/ubuntu/GitHub/girls-discord-bot/logs/bot.log | cut -c1-10 | sort | uniq -c | tail -14"`
+   (2026-11-25: 0 to 4 transcripts a day).
 1. **Provider check** (optional, a few cents): put a real `OPENAI_API_KEY` in `.dev.vars`, temporarily add
    `"ai": { "binding": "AI" }` to `wrangler.dev.jsonc`, run `make dev` with `WAI_ENABLED=true`, inject voice
    events pointing at your own uploads; try `WHISPER_AUDIO_INPUT=stream`. Send one real `.mp3` to
@@ -209,7 +210,7 @@ Deploys are local (`make deploy`, i.e. `wrangler deploy`); CI only builds and dr
    npx wrangler queues create girls-transcribe-dlq
    # Fill DISCORD_APPLICATION_ID and DISCORD_PUBLIC_KEY in wrangler.jsonc, then (Git Bash):
    put_from_vps() {
-     v="$(ssh -t ovh "sudo sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?$1[[:space:]]*=[[:space:]]*//p' /root/girls-discord-bot/.env" | tr -d '\r' | sed 's/^["'\'']//; s/["'\'']$//')"
+     v="$(ssh ovh "sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?$1[[:space:]]*=[[:space:]]*//p' /home/ubuntu/GitHub/girls-discord-bot/.env" | tr -d '\r' | sed 's/^["'\'']//; s/["'\'']$//')"
      [ "${#v}" -gt 20 ] || { echo "$1: value missing or too short; not stored" >&2; return 1; }
      printf '%s' "$v" | npx wrangler secret put "$1"; unset v
    }
